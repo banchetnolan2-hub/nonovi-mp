@@ -86,6 +86,9 @@ pub struct NvRemoteInfo {
     /// Personnage : nombre d'éléments de sa tenue (0 : inconnue), à lire
     /// avec `nv_remote_outfit`.
     pub outfit_count: u32,
+    /// Personnage passager : véhicule (identifiant réseau, 0 : aucun) et place (0 = premier passager).
+    pub passenger_of: u32,
+    pub passenger_seat: i32,
 }
 
 #[repr(C)]
@@ -337,6 +340,18 @@ pub unsafe extern "C" fn nv_set_outfit(c: *mut NvClient, local_ref: u32, items: 
     })
 }
 
+/// Personnage possédé : assis comme passager dans le véhicule `vehicle`
+/// (identifiant réseau, 0 : nulle part) à la place `seat` (0 = premier passager).
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_passenger(c: *mut NvClient, local_ref: u32, vehicle: u32, seat: i32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            let v = if vehicle != 0 && (0..=255).contains(&seat) { Some((vehicle, seat as u8)) } else { None };
+            c.udp.client.set_info(local_ref, |i| i.passenger_of = v);
+        }
+    })
+}
+
 /// Tenue du personnage distant `net_id` : copie au plus `cap` éléments dans
 /// `out` et renvoie leur nombre total (0 si inconnue).
 #[no_mangle]
@@ -415,6 +430,8 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             health: if r.info.version == 0 { 1.0 } else { r.info.health },
             dead: i32::from(r.info.dead),
             outfit_count: r.info.outfit.len() as u32,
+            passenger_of: r.info.passenger_of.map_or(0, |(v, _)| v),
+            passenger_seat: r.info.passenger_of.map_or(-1, |(_, s)| i32::from(s)),
         };
         1
     })

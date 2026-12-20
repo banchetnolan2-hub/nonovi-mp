@@ -175,6 +175,8 @@ void Sync::handle_events()
             driving_ = false;
             world_applied_logged_ = false;
             my_outfit_.clear(); // renvoyée dès que mon personnage est repartagé
+            seat_net_sent_ = 0;
+            seat_sent_ = -1;
             break;
         case NV_EV_PLAYER_JOINED:
             names_[e.client_id] = text;
@@ -312,6 +314,8 @@ void Sync::update_mine(double dt_s)
         }
     }
 
+    update_my_seat(veh);
+
     for (auto it = owned_.begin(); it != owned_.end();) {
         const uint32_t ref = it->first;
         Owned& o = it->second;
@@ -342,6 +346,53 @@ void Sync::update_mine(double dt_s)
         nv_set_owned(client_, ref, nv(k.pos), nv(k.rot_deg), nv(k.vel));
         ++it;
     }
+}
+
+// Passager : j'annonce le véhicule (son id réseau) et ma place, pour que les
+// autres assoient ma copie dans leur copie de ce véhicule. Le conducteur est
+// déjà connu par le véhicule lui-même (nv_set_driver).
+void Sync::update_my_seat(NativeHandle veh)
+{
+    if (my_ped_ref_ == 0)
+        return;
+    uint32_t net = 0;
+    int32_t seat = -1;
+    if (veh.valid() && !driving_) {
+        for (const auto& [id, c] : copies_)
+            if (c.handle == veh)
+                net = id;
+        for (const auto& [ref, o] : owned_)
+            if (net == 0 && o.handle == veh)
+                net = nv_net_id(client_, ref);
+        if (net != 0) {
+            const int32_t n = std::min(game_.passenger_seats(veh), 8);
+            for (int32_t s = 0; s < n && seat < 0; ++s)
+                if (game_.ped_in_seat(veh, s) == my_ped_)
+                    seat = s;
+        }
+        if (seat < 0)
+            net = 0; // véhicule non partagé, ou place introuvable
+    }
+    if (net == seat_net_sent_ && seat == seat_sent_)
+        return;
+    nv_set_passenger(client_, my_ped_ref_, net, seat);
+    if (net != 0)
+        log("je suis passager du véhicule " + std::to_string(net) + " (place " + std::to_string(seat) + ")");
+    else if (seat_net_sent_ != 0)
+        log("je ne suis plus passager");
+    seat_net_sent_ = net;
+    seat_sent_ = seat;
+}
+
+// Mon véhicule ou ma copie pour cet id réseau (handle invalide si aucun).
+NativeHandle Sync::vehicle_handle(uint32_t net_id) const
+{
+    if (auto it = copies_.find(net_id); it != copies_.end() && it->second.phase == Phase::Live)
+        return it->second.handle;
+    for (const auto& [ref, o] : owned_)
+        if (nv_net_id(client_, ref) == net_id)
+            return o.handle;
+    return {};
 }
 
 // ---- copies des entités des autres ----------------------------------------------
@@ -470,9 +521,21 @@ void Sync::update_copies(double)
             if (auto d = vehicle_driven_by.find(r.owner); d != vehicle_driven_by.end())
                 if (auto vc = copies_.find(d->second); vc != copies_.end() && vc->second.phase == Phase::Live)
                     seat_in = vc->second.handle;
+            int32_t seat = -1;
+            if (!seat_in.valid() && r.passenger_of != 0) {
+                // Passager (vu en jeu le 20/12 : le pote assis dans la voiture de
+                // Nolan restait dehors chez Nolan et se téléportait derrière elle).
+                seat_in = vehicle_handle(r.passenger_of);
+                seat = r.passenger_seat;
+            }
             if (seat_in.valid()) {
-                if (!c.seated || game_.vehicle_of(c.handle) != seat_in) {
-                    game_.warp_into(c.handle, seat_in, -1);
+                if ((!c.seated || game_.vehicle_of(c.handle) != seat_in) && now_s_ - c.seat_try_s >= 1.0) {
+                    c.seat_try_s = now_s_; // au plus un essai par seconde (place prise...)
+                    if (c.walk_blend != 0.0f) {
+                        game_.stop_tasks(c.handle);
+                        c.walk_blend = 0.0f;
+                    }
+                    game_.warp_into(c.handle, seat_in, seat);
                     c.seated = true;
                 }
                 if (now_s_ - c.shown_s >= 2.0) {

@@ -187,6 +187,53 @@ fn measure(link: Link, seed: u64) -> (f32, f32, u16) {
     (p95, max, snaps)
 }
 
+/// Écart (p95) entre la copie pilotée du véhicule de A chez B et la position
+/// réelle de A **maintenant** (ce que voit A sur son écran au même instant).
+fn shown_vs_now(lead: bool) -> f32 {
+    let link = Link { latency_us: 50_000, jitter_us: 15_000, loss: 0.02 };
+    let mut sim = Sim::new(link, 21);
+    sim.add("alice", "");
+    sim.add("bob", "");
+    sim.clients[1].1.vehicle_lead = lead;
+    let mut car = None;
+    sim.run(1_000_000, &mut |i, c, _| {
+        if i == 0 && car.is_none() && c.is_connected() {
+            car = Some(c.spawn(EntityKind::Vehicle, 1));
+        }
+    });
+    let car = car.expect("véhicule créé");
+    let mut drive = |i: usize, c: &mut Client, t: f64| {
+        if i == 0 {
+            let (p, rot, v) = circle(0).at(t);
+            c.set_owned_state(car, p, rot, v);
+        }
+    };
+    sim.run(3_000_000, &mut drive);
+    let net = sim.clients[0].1.net_id(car).unwrap();
+    let mut errors = Vec::new();
+    for _ in 0..100 {
+        sim.run(50_000, &mut drive);
+        let now = circle(0).at(sim.now as f64 / 1e6).0;
+        if let Some(p) = sim.clients[1].1.remotes[&net].puppet {
+            errors.push(dist(p.pos, now));
+        }
+    }
+    errors.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    errors[errors.len() * 95 / 100]
+}
+
+/// Vu en jeu (20/12) : « les voitures lag, on ne les voit pas en même temps ».
+/// Sans avance, la copie montre la voiture où elle était il y a ~150 ms
+/// (≈ 4 m à 90 km/h) ; avec, là où elle est.
+#[test]
+fn vehicle_copy_is_shown_where_the_car_is_now() {
+    let late = shown_vs_now(false);
+    let now = shown_vs_now(true);
+    eprintln!("écart à l'instant présent : sans avance {late:.2} m, avec {now:.2} m");
+    assert!(late > 2.5, "sans avance la copie est en retard ({late:.2} m)");
+    assert!(now < 1.5 && now < late / 2.0, "avec avance la copie est au présent ({now:.2} m)");
+}
+
 #[test]
 fn lan_vehicle_stays_within_20_cm() {
     let (p95, max, _) = measure(Link { latency_us: 5_000, jitter_us: 2_000, loss: 0.0 }, 1);
@@ -301,7 +348,7 @@ fn late_joiner_receives_existing_entities() {
 /// permise) arrive chez l'autre joueur et chez celui qui rejoint après coup,
 /// malgré les pertes ; une liste trop longue est coupée par le serveur.
 #[test]
-fn outfit_reaches_others_and_late_joiners() {
+fn outfit_and_passenger_seat_reach_others() {
     let mut sim = Sim::new(Link { latency_us: 40_000, jitter_us: 10_000, loss: 0.1 }, 11);
     sim.add("alice", "");
     sim.add("bob", "");
@@ -329,6 +376,17 @@ fn outfit_reaches_others_and_late_joiners() {
     sim.clients[0].1.set_info(ped, |i| i.outfit = long.clone());
     sim.run(1_000_000, &mut |_, _, _| {});
     assert_eq!(sim.clients[1].1.remotes[&ped_net].info.outfit, long[..MAX_OUTFIT_ITEMS].to_vec());
+
+    // Passager : Alice monte à l'arrière de la voiture de Bob ; Bob le sait.
+    let car = sim.clients[1].1.spawn(EntityKind::Vehicle, 9);
+    sim.run(500_000, &mut |_, _, _| {});
+    let car_net = sim.clients[1].1.net_id(car).unwrap();
+    sim.clients[0].1.set_info(ped, |i| i.passenger_of = Some((car_net, 0)));
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.clients[1].1.remotes[&ped_net].info.passenger_of, Some((car_net, 0)));
+    sim.clients[0].1.set_info(ped, |i| i.passenger_of = None);
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.clients[1].1.remotes[&ped_net].info.passenger_of, None, "descendu");
 }
 
 /// Monde de l'hôte : seul l'hôte partage son trafic, et s'il part, le plus

@@ -120,6 +120,7 @@ private:
         int outfit_tries = 0;      // échecs pour la tenue voulue
         // Marche : dernière consigne envoyée (play.cpp).
         Vec3 walk_aim{};
+        double seat_try_s = -100.0; // dernier essai pour l'asseoir dans un véhicule
     };
 
     struct Owned {
@@ -167,6 +168,10 @@ private:
     void update_travel();
     void start_travel(int32_t player_id, bool automatic);
     [[nodiscard]] std::string player_name(int32_t id) const;
+
+    // Passager (sync.cpp) : ma place, et le véhicule d'un id réseau chez moi.
+    void update_my_seat(NativeHandle veh);
+    [[nodiscard]] NativeHandle vehicle_handle(uint32_t net_id) const;
 
     void handle_events();
     void log_status();
@@ -239,7 +244,9 @@ private:
     // Vêtements (outfit.cpp).
     double outfit_read_s_ = -100.0;
     std::vector<uint64_t> my_outfit_;
-    uint32_t outfit_ref_ = 0; // personnage dont my_outfit_ est la tenue
+    uint32_t outfit_ref_ = 0;
+    uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
+    int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;
     int ped_snaps_ = 0; // recalages des personnages copiés depuis le dernier état (play.cpp)
 };
