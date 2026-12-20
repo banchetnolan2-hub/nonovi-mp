@@ -51,6 +51,10 @@ struct Args {
     /// Modèle des personnages. Par défaut : celui du joueur suivi.
     #[arg(long, value_parser = parse_hash)]
     ped_model: Option<u64>,
+    /// Avec --follow : distance (m) entre le joueur suivi et le premier véhicule ;
+    /// les suivants sont 8 m plus loin chacun.
+    #[arg(long, default_value_t = 20.0)]
+    radius: f32,
     /// Les personnages marchent à côté au lieu de conduire.
     #[arg(long)]
     walk: bool,
@@ -130,7 +134,7 @@ fn main() -> std::io::Result<()> {
                     anchor = Some(pos);
                     for (i, b) in bots.iter_mut().enumerate() {
                         b.circle.center = [pos[0], pos[1], pos[2]];
-                        b.circle.radius = 20.0 + 8.0 * i as f32;
+                        b.circle.radius = args.radius + 8.0 * i as f32;
                     }
                 }
             }

@@ -156,6 +156,19 @@ public:
         h = {};
     }
 
+    // Point rose sur la carte et la mini-carte, attaché à l'entité (MAP::BLIP_ADD_FOR_ENTITY,
+    // style de débogage documenté par le SDK). Renvoie 0 en cas d'échec.
+    [[nodiscard]] int32_t add_marker(NativeHandle h) const
+    {
+        return vise::game::Map(inv_).add_blip_for_entity(vise::game::Map::kBlipStyleDebugPink, h);
+    }
+    void remove_marker(int32_t& blip) const
+    {
+        if (blip != 0)
+            (void)vise::game::Map(inv_).remove_blip(blip);
+        blip = 0;
+    }
+
     void warp_into(NativeHandle ped, NativeHandle veh, int32_t seat = -1) const
     {
         (void)vise::game::Task(inv_).warp_ped_into_vehicle(ped, veh, seat);
