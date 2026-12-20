@@ -38,6 +38,7 @@ constexpr int kClockTolerance = 2;      // minutes de jeu d'écart tolérées ch
 
 constexpr int32_t kCopyHealthPool = 5000; // réserve de santé d'une copie de joueur
 constexpr int32_t kMinHit = 3;            // en dessous : bruit de la physique, ignoré
+constexpr int32_t kMaxHit = 400;          // au-dessus : pas un vrai coup (réglage de santé), ignoré
 
 // Conducteurs des copies du trafic.
 constexpr double kDriverModelTimeout = 10.0;
@@ -140,6 +141,7 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
     if (!c.health_ready) {
         game_.set_health_pool(c.handle, kCopyHealthPool);
         c.health_ready = true;
+        c.last_hp = -1; // la santé de référence est mesurée à l'image suivante
     }
     if (r.dead) {
         if (!c.dead) {
@@ -161,12 +163,29 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
         (void)net_id;
         return;
     }
+    // Coups reçus par la copie. On compare à la santé MESURÉE à l'image
+    // précédente, jamais à la réserve demandée : en jeu, la réserve de 5000 n'est
+    // pas toujours appliquée (la copie reste à ~200) et l'ancien calcul envoyait
+    // alors « -4800 » à chaque image, ce qui tuait l'autre joueur en boucle.
+    if (game_.is_dead(c.handle)) {
+        // Morte chez nous alors que le joueur est vivant chez lui : on la recrée.
+        drop(c);
+        c = Copy{};
+        c.kind = r.kind;
+        c.model = r.model;
+        c.owner = r.owner;
+        c.since_s = now_s_;
+        return;
+    }
     const int32_t hp = game_.health(c.handle);
-    if (hp < kCopyHealthPool) {
-        const int32_t hit = kCopyHealthPool - hp;
-        if (hit >= kMinHit)
+    if (c.last_hp >= 0 && hp < c.last_hp) {
+        const int32_t hit = c.last_hp - hp;
+        if (hit >= kMinHit && hit <= kMaxHit)
             nv_damage(client_, net_id, static_cast<float>(hit));
-        game_.set_health(c.handle, kCopyHealthPool);
+        game_.set_health(c.handle, c.last_hp); // remise à niveau (si le jeu l'accepte)
+        c.last_hp = -1;                        // re-mesure à l'image suivante
+    } else {
+        c.last_hp = hp;
     }
 
     // Marche.

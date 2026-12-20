@@ -46,6 +46,8 @@ const FAR_DIVIDER: u64 = 6;
 const STATES_PER_PACKET: usize = 20;
 const RELIABLE_PER_PACKET: usize = 16;
 const EVENT_LOG: usize = 200;
+/// Plus gros coup transmis (points de vie). Au-delà, c'est un bug de client, pas un tir.
+const MAX_HIT: f32 = 400.0;
 
 pub(crate) struct Client {
     pub id: ClientId,
@@ -431,8 +433,12 @@ impl Server {
                 if e.kind != EntityKind::Player || !(amount.is_finite() && amount > 0.0) {
                     return self.reject(from, format!("coup invalide sur l'entité {net_id}"), now_us);
                 }
+                // Un vrai coup ne dépasse jamais MAX_HIT, et un mort ne reçoit plus
+                // de coups : sinon un client bogué peut tuer un joueur en boucle.
+                if amount > MAX_HIT || e.info.dead {
+                    return;
+                }
                 let Some(owner) = e.owner.filter(|o| *o != me) else { return };
-                let amount = amount.min(10_000.0);
                 if let Some(c) = self.clients.values_mut().find(|c| c.id == owner) {
                     c.tx.push(Message::Damage { net_id, amount, from: Some(me) });
                 }
