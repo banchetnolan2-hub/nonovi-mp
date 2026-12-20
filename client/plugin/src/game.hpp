@@ -8,7 +8,16 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace nonovi {
 
@@ -241,6 +250,29 @@ public:
     // vérifiée dans docs/natives-verified-1.0.2.1.md de VISE.
     [[nodiscard]] bool screen_visible() const { return inv_.call<bool>(vise::natives::CAMERA::IS_SCREEN_FADED_IN); }
 
+    // ---- entités du jeu autour du joueur -------------------------------------------
+    // PED::GET_PED_NEARBY_VEHICLES (ped, &out) et PED::GET_PED_NEARBY_PEDS
+    // (ped, &out, -1) : vérifiées en jeu par VISE (docs/re-deep/
+    // entity-lifecycle-1.0.2.1.md §5, portée 50-66 m, 32 au plus). Elles écrivent
+    // dans out[0] un pointeur vers un tableau de script, à lire dans le même
+    // tick : nombre u32 à +0x08, taille d'élément u32 (0x10) à +0x10, références
+    // de 16 octets à partir de +0x28. Remplace GET_CLOSEST_VEHICLE sans modèle,
+    // qui faisait planter le jeu (test en jeu du 20/12).
+    [[nodiscard]] std::vector<NativeHandle> nearby_vehicles(NativeHandle ped) const
+    {
+        alignas(16) uint64_t buf[8]{};
+        if (!inv_.invoke_void(vise::natives::PED::GET_PED_NEARBY_VEHICLES, ped, &buf[0]))
+            return {};
+        return read_entity_array(buf[0]);
+    }
+    [[nodiscard]] std::vector<NativeHandle> nearby_peds(NativeHandle ped) const
+    {
+        alignas(16) uint64_t buf[8]{};
+        if (!inv_.invoke_void(vise::natives::PED::GET_PED_NEARBY_PEDS, ped, &buf[0], int32_t{-1}))
+            return {};
+        return read_entity_array(buf[0]);
+    }
+
     // ---- nettoyage du monde de l'invité -------------------------------------------
     // Ces tests suivent la liste de contrôle de la doc VISE
     // (docs/re-deep/entity-lifecycle-1.0.2.1.md, section 3) avant de retirer une
@@ -266,6 +298,48 @@ public:
     [[nodiscard]] uint64_t model_of(NativeHandle h) const { return entity(h).model_hash(); }
 
 private:
+    // Lecture prudente du tableau : la mémoire est vérifiée avant d'être lue, et
+    // un en-tête inattendu donne une liste vide plutôt qu'une lecture au hasard.
+    static std::vector<NativeHandle> read_entity_array(uint64_t addr)
+    {
+        constexpr uint32_t kMaxCount = 64;
+        std::vector<NativeHandle> out;
+        if (addr < 0x10000 || !readable(addr, 0x28))
+            return out;
+        const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
+        uint32_t count = 0, elem = 0;
+        std::memcpy(&count, base + 0x08, sizeof count);
+        std::memcpy(&elem, base + 0x10, sizeof elem);
+        if (elem != 0x10 || count > kMaxCount || !readable(addr + 0x28, size_t{count} * 16))
+            return out;
+        for (uint32_t i = 0; i < count; ++i) {
+            NativeHandle h{};
+            std::memcpy(&h, base + 0x28 + size_t{i} * 16, sizeof h);
+            if (h.valid())
+                out.push_back(h);
+        }
+        return out;
+    }
+    static bool readable(uint64_t addr, size_t len)
+    {
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi{};
+        const auto* p = reinterpret_cast<const void*>(static_cast<uintptr_t>(addr));
+        if (VirtualQuery(p, &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT)
+            return false;
+        if ((mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                            PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0 ||
+            (mbi.Protect & PAGE_GUARD) != 0)
+            return false;
+        const auto end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        return static_cast<uintptr_t>(addr) + len <= end;
+#else
+        (void)addr;
+        (void)len;
+        return false;
+#endif
+    }
+
     vise::game::NativeInvoker inv_;
     std::optional<uint64_t> create_vehicle_;
     std::optional<uint64_t> create_ped_;
