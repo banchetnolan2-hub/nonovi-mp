@@ -130,6 +130,8 @@ private:
     bool ready_logged_ = false;
     double nearby_scan_s_ = -1.0;
     double guest_clear_s_ = 0.0;
+    double generators_off_s_ = -100.0;
+    bool generators_logged_ = false;
     double wide_clear_s_ = -100.0;   // dernier nettoyage de grande zone (invité)
     bool wide_clear_off_ = false;    // coupé s'il a retiré une de mes copies
     int wide_clears_ = 0;  // dernier retrait global du trafic (invité)
