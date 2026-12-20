@@ -219,6 +219,7 @@ void Sync::set_phase(Copy& c, Phase p) const
 {
     c.phase = p;
     c.since_s = now_s_;
+    c.fresh = true;
 }
 
 bool Sync::spawn_in_progress() const
@@ -367,6 +368,17 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
             c.attempts = kMaxAttempts;
             return;
         }
+        if (c.fresh) {
+            c.fresh = false;
+            // Chaque passage par cette phase est un essai, quel que soit l'échec qui suit.
+            ++c.attempts;
+            if (!game_.model_valid(c.model)) {
+                log("copie " + who + " impossible : le modèle " + hex(c.model) + " n'existe pas dans le jeu");
+                set_phase(c, Phase::Failed);
+                c.attempts = kMaxAttempts;
+                return;
+            }
+        }
         game_.request_model(c.model);
         if (game_.model_loaded(c.model)) {
             if (!spawn_in_progress())
@@ -383,7 +395,6 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
         const auto r = vehicle ? game_.create_vehicle(c.model, pos, heading) : game_.create_ped(c.model, pos, heading);
         if (r == CreateResult::Accepted) {
             c.spawn_pos = pos;
-            ++c.attempts;
             set_phase(c, Phase::Find);
         } else if (r == CreateResult::Busy && in_phase < kCreateTimeout) {
             // file du jeu occupée : on redemande au prochain tick
