@@ -40,6 +40,8 @@ constexpr double kCandidateMaxAge = 3.0;
 constexpr float kCandidateRadius = 6.0f;
 constexpr int32_t kFindFlags = 70;           // valeur qui a fonctionné en jeu pour les copies
 constexpr float kProbeRadius = 25.0f;
+constexpr double kReadyDelay = 5.0;          // attente après la fin du chargement (s)
+constexpr int kMaxLookupsPerTick = 4;        // recherches de véhicules signalés par tick
 constexpr double kGuestClearPeriod = 2.0;    // retrait global du trafic chez l'invité (s)
 constexpr float kSweepRange = 90.0f;         // l'invité nettoie jusqu'à cette distance
 
@@ -132,22 +134,50 @@ void Sync::share_ambient(NativeHandle veh, uint64_t model)
         owned_[ref] = Owned{NV_KIND_AMBIENT, veh, -1, 0}; // -1 : personne au volant, rien à annoncer
 }
 
+// Test en jeu (hôte) : écran noir au chargement, le plugin bloquait le jeu dès
+// qu'il devenait hôte, avant même la fin du chargement. Le travail sur le
+// trafic attend donc que le jeu soit chargé (écran visible, personnage partagé)
+// depuis 5 s. Pendant le chargement, rien n'est cherché ni retiré.
+bool Sync::world_ready()
+{
+    const bool ok = my_ped_.valid() && my_ped_ref_ != 0 && game_.screen_visible();
+    if (!ok) {
+        ready_since_s_ = -1.0;
+        return false;
+    }
+    if (ready_since_s_ < 0.0)
+        ready_since_s_ = now_s_;
+    if (now_s_ - ready_since_s_ < kReadyDelay)
+        return false;
+    if (!ready_logged_) {
+        ready_logged_ = true;
+        log("jeu chargé : le travail sur le trafic commence");
+    }
+    return true;
+}
+
 void Sync::update_traffic_host()
 {
-    if (!my_ped_.valid())
+    if (!world_ready()) {
+        candidates_.clear();
         return;
+    }
     const Vec3 me = game_.entity(my_ped_).coords();
 
-    // 1. Véhicules signalés par VISE, retrouvés par modèle et position.
-    for (auto it = candidates_.begin(); it != candidates_.end();) {
+    // 1. Véhicules signalés par VISE, retrouvés par modèle et position
+    //    (au plus 4 recherches par tick).
+    int lookups = 0;
+    for (auto it = candidates_.begin(); it != candidates_.end() && lookups < kMaxLookupsPerTick;) {
         const double age = now_s_ - it->seen_s;
         if (age < kCandidateMinAge) {
             ++it;
             continue;
         }
-        const NativeHandle v = dist(it->pos, me) <= kAdoptRange
-                                   ? game_.closest_vehicle(it->pos, kCandidateRadius, it->model, kFindFlags)
-                                   : NativeHandle{};
+        NativeHandle v{};
+        if (dist(it->pos, me) <= kAdoptRange) {
+            ++lookups;
+            v = game_.closest_vehicle(it->pos, kCandidateRadius, it->model, kFindFlags);
+        }
         if (v.valid() || age > kCandidateMaxAge) {
             share_ambient(v, it->model);
             it = candidates_.erase(it);
@@ -156,7 +186,12 @@ void Sync::update_traffic_host()
         }
     }
 
-    // 2. Recherche sans modèle autour de l'hôte (non vérifiée sur ce jeu).
+    // 2. Recherche sans modèle autour de l'hôte (non vérifiée sur ce jeu). Le
+    //    journal note le premier essai : s'il bloque le jeu, ce sera la dernière ligne.
+    if (!probe_tried_) {
+        probe_tried_ = true;
+        log("essai de la recherche de voitures sans modèle");
+    }
     const auto& p = kProbe[probe_index_++ % kProbe.size()];
     const NativeHandle v = game_.closest_vehicle({me.x + p[0], me.y + p[1], me.z}, kProbeRadius, 0, kFindFlags);
     if (v.valid() && !handle_in_use(v)) {
@@ -193,9 +228,14 @@ void Sync::update_traffic_guest()
         game_.clear_traffic();
     }
 
-    // Balayage autour de moi : voitures garées et piétons déjà présents.
-    if (!my_ped_.valid())
+    // Balayage autour de moi : voitures garées et piétons déjà présents,
+    // seulement une fois le jeu chargé.
+    if (!world_ready())
         return;
+    if (!probe_tried_) {
+        probe_tried_ = true;
+        log("essai du nettoyage autour de moi (recherche sans modèle)");
+    }
     const Vec3 me = game_.entity(my_ped_).coords();
     const auto& p = kProbe[probe_index_++ % kProbe.size()];
     const Vec3 at{me.x + p[0], me.y + p[1], me.z};

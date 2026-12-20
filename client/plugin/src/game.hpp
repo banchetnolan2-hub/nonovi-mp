@@ -237,6 +237,10 @@ public:
     // Retire d'un coup le trafic déjà présent (VEHICLE::_CLEAR_AMBIENT_VEHICLE_POPULATION).
     void clear_traffic() const { (void)vise::game::Population(inv_).clear_ambient_vehicle_population(); }
 
+    // Écran visible (fin du chargement ou d'un fondu). CAMERA::IS_SCREEN_FADED_IN,
+    // vérifiée dans docs/natives-verified-1.0.2.1.md de VISE.
+    [[nodiscard]] bool screen_visible() const { return inv_.call<bool>(vise::natives::CAMERA::IS_SCREEN_FADED_IN); }
+
     // ---- nettoyage du monde de l'invité -------------------------------------------
     // Ces tests suivent la liste de contrôle de la doc VISE
     // (docs/re-deep/entity-lifecycle-1.0.2.1.md, section 3) avant de retirer une
