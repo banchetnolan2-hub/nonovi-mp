@@ -1,0 +1,558 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::SocketAddr;
+
+use nonovi_protocol::*;
+
+use crate::diagnostics::{self, Diagnostics};
+
+/// Réglages du serveur.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub password: String,
+    pub max_players: usize,
+    /// Fréquence de diffusion des états aux joueurs proches.
+    pub send_rate_hz: u16,
+    /// Au-delà de cette distance, les états sont envoyés 6 fois moins souvent.
+    pub near_distance_m: f32,
+    /// Délai sans paquet avant de considérer un joueur comme parti.
+    pub timeout_us: u64,
+    /// Nombre maximal d'entités par joueur.
+    pub max_entities_per_client: usize,
+    /// Un véhicule sans propriétaire depuis ce délai est supprimé.
+    pub orphan_timeout_us: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            password: String::new(),
+            max_players: 16,
+            send_rate_hz: 30,
+            near_distance_m: 300.0,
+            timeout_us: 10_000_000,
+            max_entities_per_client: 32,
+            orphan_timeout_us: 300_000_000,
+        }
+    }
+}
+
+/// Un datagramme à envoyer.
+pub type Outgoing = (SocketAddr, Vec<u8>);
+
+const FAR_DIVIDER: u64 = 6;
+const STATES_PER_PACKET: usize = 20;
+const RELIABLE_PER_PACKET: usize = 16;
+const EVENT_LOG: usize = 200;
+
+pub(crate) struct Client {
+    pub id: ClientId,
+    pub name: String,
+    pub addr: SocketAddr,
+    pub joined_us: u64,
+    pub last_heard_us: u64,
+    pub tx: ReliableSender,
+    pub rx: ReliableReceiver,
+    pub seq_out: u32,
+    pub unreliable_out: Vec<Message>,
+    /// Pings reçus : (heure client, heure serveur de réception).
+    pub pending_pongs: Vec<(u64, u64)>,
+    pub states_out: BTreeMap<NetId, EntityState>,
+    pub stats: diagnostics::ClientStats,
+    pub report: Option<ClientReport>,
+}
+
+pub(crate) struct Entity {
+    pub kind: EntityKind,
+    pub model: u64,
+    pub owner: Option<ClientId>,
+    pub created_us: u64,
+    pub last_state: Option<EntityState>,
+    pub last_state_recv_us: u64,
+    pub states_received: u64,
+    pub info: VehicleInfo,
+    /// Nouvel état reçu depuis la dernière diffusion.
+    pub dirty: bool,
+    /// Depuis quand l'entité n'a plus de propriétaire.
+    pub orphaned_since_us: Option<u64>,
+}
+
+pub struct Server {
+    pub(crate) cfg: Config,
+    pub(crate) clients: HashMap<SocketAddr, Client>,
+    pub(crate) entities: BTreeMap<NetId, Entity>,
+    next_client_id: ClientId,
+    next_net_id: NetId,
+    tick_count: u64,
+    pub(crate) events: VecDeque<(u64, String)>,
+    pub(crate) counters: diagnostics::ServerCounters,
+}
+
+impl Server {
+    pub fn new(cfg: Config) -> Self {
+        Self {
+            cfg,
+            clients: HashMap::new(),
+            entities: BTreeMap::new(),
+            next_client_id: 1,
+            next_net_id: 1,
+            tick_count: 0,
+            events: VecDeque::new(),
+            counters: Default::default(),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub(crate) fn log(&mut self, now_us: u64, msg: String) {
+        tracing::info!("{msg}");
+        self.events.push_back((now_us, msg));
+        if self.events.len() > EVENT_LOG {
+            self.events.pop_front();
+        }
+    }
+
+    fn client_id_of(&self, addr: SocketAddr) -> Option<ClientId> {
+        self.clients.get(&addr).map(|c| c.id)
+    }
+
+    fn broadcast_reliable(&mut self, msg: Message, except: Option<ClientId>) {
+        for c in self.clients.values_mut() {
+            if Some(c.id) != except {
+                c.tx.push(msg.clone());
+            }
+        }
+    }
+
+    /// Traite un datagramme reçu. Les réponses partent au prochain [`Server::tick`],
+    /// sauf un refus de connexion, renvoyé immédiatement (l'expéditeur n'a pas de session).
+    pub fn handle(&mut self, from: SocketAddr, bytes: &[u8], now_us: u64) -> Vec<Outgoing> {
+        self.counters.bytes_in += bytes.len() as u64;
+        self.counters.packets_in += 1;
+        let packet = match decode(bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                self.counters.decode_errors += 1;
+                if let Some(c) = self.clients.get_mut(&from) {
+                    c.stats.decode_errors += 1;
+                }
+                tracing::debug!(%from, "paquet rejeté : {e}");
+                return Vec::new();
+            }
+        };
+        if packet.protocol != PROTOCOL_VERSION {
+            return self.refuse(from, RefuseReason::WrongProtocol, now_us);
+        }
+
+        if !self.clients.contains_key(&from) {
+            // Seul un Hello peut ouvrir une session.
+            let hello = packet.reliable.iter().find_map(|(_, m)| match m {
+                Message::Hello { protocol, name, password } => Some((*protocol, name.clone(), password.clone())),
+                _ => None,
+            });
+            let Some((protocol, name, password)) = hello else { return Vec::new() };
+            if let Some(reason) = self.check_hello(protocol, &name, &password) {
+                return self.refuse(from, reason, now_us);
+            }
+            self.accept(from, name, now_us);
+        }
+
+        let client = self.clients.get_mut(&from).expect("session ouverte ci-dessus");
+        client.last_heard_us = now_us;
+        client.stats.on_packet(packet.seq, bytes.len());
+        client.tx.ack(&packet.acks);
+        let mut messages = Vec::new();
+        for (id, msg) in packet.reliable {
+            if let Some(m) = client.rx.receive(id, msg) {
+                messages.push(m);
+            }
+        }
+        messages.extend(packet.unreliable);
+        for m in messages {
+            self.on_message(from, m, now_us);
+        }
+        Vec::new()
+    }
+
+    fn check_hello(&self, protocol: u16, name: &str, password: &str) -> Option<RefuseReason> {
+        if protocol != PROTOCOL_VERSION {
+            return Some(RefuseReason::WrongProtocol);
+        }
+        if password != self.cfg.password {
+            return Some(RefuseReason::WrongPassword);
+        }
+        let n = name.trim();
+        if n.is_empty() || n.chars().count() > 24 || n.chars().any(char::is_control) {
+            return Some(RefuseReason::InvalidName);
+        }
+        if self.clients.values().any(|c| c.name.eq_ignore_ascii_case(n)) {
+            return Some(RefuseReason::NameTaken);
+        }
+        if self.clients.len() >= self.cfg.max_players {
+            return Some(RefuseReason::ServerFull);
+        }
+        None
+    }
+
+    fn refuse(&mut self, to: SocketAddr, reason: RefuseReason, now_us: u64) -> Vec<Outgoing> {
+        self.log(now_us, format!("connexion refusée pour {to} : {reason:?}"));
+        let p = Packet {
+            protocol: PROTOCOL_VERSION,
+            seq: 0,
+            reliable: vec![],
+            acks: vec![],
+            unreliable: vec![Message::Refused { reason }],
+        };
+        let bytes = encode(&p).expect("refus toujours petit");
+        self.counters.bytes_out += bytes.len() as u64;
+        vec![(to, bytes)]
+    }
+
+    fn accept(&mut self, addr: SocketAddr, name: String, now_us: u64) {
+        let id = self.next_client_id;
+        self.next_client_id = self.next_client_id.wrapping_add(1).max(1);
+        let name = name.trim().to_string();
+        let mut c = Client {
+            id,
+            name: name.clone(),
+            addr,
+            joined_us: now_us,
+            last_heard_us: now_us,
+            tx: ReliableSender::default(),
+            rx: ReliableReceiver::default(),
+            seq_out: 0,
+            unreliable_out: Vec::new(),
+            pending_pongs: Vec::new(),
+            states_out: BTreeMap::new(),
+            stats: Default::default(),
+            report: None,
+        };
+        c.tx.push(Message::Welcome { client_id: id, server_time_us: now_us, send_rate_hz: self.cfg.send_rate_hz });
+        // État du monde pour le nouveau venu.
+        for other in self.clients.values() {
+            c.tx.push(Message::PlayerJoined { client_id: other.id, name: other.name.clone() });
+        }
+        for (&net_id, e) in &self.entities {
+            c.tx.push(Message::Spawned { net_id, kind: e.kind, model: e.model, owner: e.owner, local_ref: None });
+            if e.kind == EntityKind::Vehicle && e.info.version > 0 {
+                c.tx.push(Message::VehicleChanged { net_id, info: e.info.clone() });
+            }
+        }
+        self.broadcast_reliable(Message::PlayerJoined { client_id: id, name: name.clone() }, None);
+        self.clients.insert(addr, c);
+        self.log(now_us, format!("{name} (#{id}) connecté depuis {addr}"));
+    }
+
+    fn reject(&mut self, from: SocketAddr, what: String, now_us: u64) {
+        let Some(c) = self.clients.get_mut(&from) else { return };
+        c.stats.rejected += 1;
+        // Au plus un message de rejet par seconde et par joueur, pour ne pas inonder le lien.
+        if now_us.saturating_sub(c.stats.last_reject_sent_us) >= 1_000_000 {
+            c.stats.last_reject_sent_us = now_us;
+            c.tx.push(Message::Rejected { what: what.clone() });
+            let name = c.name.clone();
+            self.log(now_us, format!("rejet pour {name} : {what}"));
+        }
+    }
+
+    fn on_message(&mut self, from: SocketAddr, msg: Message, now_us: u64) {
+        let Some(me) = self.client_id_of(from) else { return };
+        match msg {
+            Message::Hello { .. } => {} // doublon du Hello d'ouverture
+            Message::Ping { client_time_us } => {
+                if let Some(c) = self.clients.get_mut(&from) {
+                    c.pending_pongs.push((client_time_us, now_us));
+                }
+            }
+            Message::ClientReport(r) => {
+                if let Some(c) = self.clients.get_mut(&from) {
+                    c.report = Some(r);
+                }
+            }
+            Message::SpawnRequest { local_ref, kind, model } => {
+                let owned = self.entities.values().filter(|e| e.owner == Some(me)).count();
+                if owned >= self.cfg.max_entities_per_client {
+                    return self.reject(from, format!("trop d'entités ({owned})"), now_us);
+                }
+                if kind == EntityKind::Player
+                    && self.entities.values().any(|e| e.kind == EntityKind::Player && e.owner == Some(me))
+                {
+                    return self.reject(from, "un seul personnage par joueur".into(), now_us);
+                }
+                let net_id = self.next_net_id;
+                self.next_net_id += 1;
+                let info = VehicleInfo { version: 0, body_health: 1000.0, engine_health: 1000.0, seats: vec![] };
+                self.entities.insert(
+                    net_id,
+                    Entity {
+                        kind,
+                        model,
+                        owner: Some(me),
+                        created_us: now_us,
+                        last_state: None,
+                        last_state_recv_us: 0,
+                        states_received: 0,
+                        info,
+                        dirty: false,
+                        orphaned_since_us: None,
+                    },
+                );
+                for c in self.clients.values_mut() {
+                    let local_ref = (c.id == me).then_some(local_ref);
+                    c.tx.push(Message::Spawned { net_id, kind, model, owner: Some(me), local_ref });
+                }
+                self.log(now_us, format!("#{me} crée l'entité {net_id} ({kind:?}, modèle {model:#x})"));
+            }
+            Message::State(s) => {
+                let Some(e) = self.entities.get_mut(&s.net_id) else {
+                    return self.reject(from, format!("état pour une entité inconnue {}", s.net_id), now_us);
+                };
+                if e.owner != Some(me) {
+                    if let Some(c) = self.clients.get_mut(&from) {
+                        c.stats.ownership_violations += 1;
+                    }
+                    return self.reject(
+                        from,
+                        format!("état pour l'entité {} sans en être propriétaire", s.net_id),
+                        now_us,
+                    );
+                }
+                if !s.pos.iter().chain(&s.rot).chain(&s.vel).all(|v| v.is_finite()) {
+                    return self.reject(from, format!("état invalide (NaN) pour l'entité {}", s.net_id), now_us);
+                }
+                // Un état plus vieux que le dernier reçu est simplement ignoré.
+                if e.last_state.is_some_and(|l| l.time_us >= s.time_us) {
+                    if let Some(c) = self.clients.get_mut(&from) {
+                        c.stats.stale_states += 1;
+                    }
+                    return;
+                }
+                e.last_state = Some(s);
+                e.last_state_recv_us = now_us;
+                e.states_received += 1;
+                e.dirty = true;
+                if let Some(c) = self.clients.get_mut(&from) {
+                    c.stats.states_in += 1;
+                }
+            }
+            Message::TakeOwnership { net_id } => {
+                let Some(e) = self.entities.get_mut(&net_id) else {
+                    return self.reject(from, format!("propriété demandée sur une entité inconnue {net_id}"), now_us);
+                };
+                if e.kind != EntityKind::Vehicle {
+                    return self.reject(from, format!("l'entité {net_id} n'est pas un véhicule"), now_us);
+                }
+                if e.owner == Some(me) {
+                    return;
+                }
+                // Refusé si le propriétaire actuel est au volant.
+                let driver = e.info.seats.first().copied().flatten();
+                if let Some(owner) = e.owner.filter(|o| driver == Some(*o)) {
+                    return self.reject(from, format!("le véhicule {net_id} est conduit par #{owner}"), now_us);
+                }
+                let previous = e.owner;
+                e.owner = Some(me);
+                e.orphaned_since_us = None;
+                // Le nouvel historique part de zéro : l'ancien propriétaire avait sa propre horloge.
+                e.last_state = None;
+                self.broadcast_reliable(Message::OwnerChanged { net_id, owner: Some(me) }, None);
+                self.log(now_us, format!("véhicule {net_id} : propriétaire {previous:?} -> #{me}"));
+            }
+            Message::UpdateVehicle { net_id, mut info } => {
+                let Some(e) = self.entities.get_mut(&net_id) else { return };
+                if e.owner != Some(me) {
+                    if let Some(c) = self.clients.get_mut(&from) {
+                        c.stats.ownership_violations += 1;
+                    }
+                    return self.reject(
+                        from,
+                        format!("état discret du véhicule {net_id} sans en être propriétaire"),
+                        now_us,
+                    );
+                }
+                info.version = e.info.version + 1;
+                e.info = info.clone();
+                self.broadcast_reliable(Message::VehicleChanged { net_id, info }, Some(me));
+            }
+            Message::Despawn { net_id } => {
+                let Some(e) = self.entities.get(&net_id) else { return };
+                if e.owner != Some(me) {
+                    return self.reject(
+                        from,
+                        format!("suppression de l'entité {net_id} sans en être propriétaire"),
+                        now_us,
+                    );
+                }
+                self.entities.remove(&net_id);
+                self.broadcast_reliable(Message::Despawned { net_id }, None);
+                self.log(now_us, format!("#{me} supprime l'entité {net_id}"));
+            }
+            Message::Bye => self.drop_client(from, "départ", now_us),
+            // Messages serveur -> client reçus d'un client : ignorés.
+            _ => self.reject(from, "message réservé au serveur".into(), now_us),
+        }
+    }
+
+    fn drop_client(&mut self, addr: SocketAddr, why: &str, now_us: u64) {
+        let Some(c) = self.clients.remove(&addr) else { return };
+        let id = c.id;
+        let mut despawned = Vec::new();
+        let mut orphaned = Vec::new();
+        let mut seats_changed = Vec::new();
+        for (&net_id, e) in self.entities.iter_mut() {
+            if e.owner == Some(id) {
+                if e.kind == EntityKind::Player {
+                    despawned.push(net_id);
+                } else {
+                    // Le véhicule reste dans le monde, figé, jusqu'à ce qu'un autre joueur le prenne.
+                    e.owner = None;
+                    e.orphaned_since_us = Some(now_us);
+                    orphaned.push(net_id);
+                }
+            }
+            if e.info.seats.contains(&Some(id)) {
+                e.info.seats.iter_mut().filter(|s| **s == Some(id)).for_each(|s| *s = None);
+                e.info.version += 1;
+                seats_changed.push((net_id, e.info.clone()));
+            }
+        }
+        for net_id in &despawned {
+            self.entities.remove(net_id);
+            self.broadcast_reliable(Message::Despawned { net_id: *net_id }, None);
+        }
+        for net_id in &orphaned {
+            self.broadcast_reliable(Message::OwnerChanged { net_id: *net_id, owner: None }, None);
+        }
+        for (net_id, info) in seats_changed {
+            self.broadcast_reliable(Message::VehicleChanged { net_id, info }, None);
+        }
+        self.broadcast_reliable(Message::PlayerLeft { client_id: id }, None);
+        self.log(now_us, format!("{} (#{id}) parti ({why}), {} véhicule(s) sans propriétaire", c.name, orphaned.len()));
+    }
+
+    /// Position du personnage d'un joueur, pour le tri par distance.
+    fn player_pos(&self, id: ClientId) -> Option<[f32; 3]> {
+        self.entities
+            .values()
+            .find(|e| e.kind == EntityKind::Player && e.owner == Some(id))
+            .and_then(|e| e.last_state.map(|s| s.pos))
+    }
+
+    /// À appeler `send_rate_hz` fois par seconde. Renvoie les datagrammes à envoyer.
+    pub fn tick(&mut self, now_us: u64) -> Vec<Outgoing> {
+        self.tick_count += 1;
+
+        // 1. Départs par délai dépassé.
+        let timed_out: Vec<_> = self
+            .clients
+            .values()
+            .filter(|c| now_us.saturating_sub(c.last_heard_us) > self.cfg.timeout_us)
+            .map(|c| c.addr)
+            .collect();
+        for addr in timed_out {
+            self.drop_client(addr, "délai dépassé", now_us);
+        }
+
+        // 2. Véhicules abandonnés trop longtemps.
+        let expired: Vec<NetId> = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.orphaned_since_us.is_some_and(|t| now_us.saturating_sub(t) > self.cfg.orphan_timeout_us))
+            .map(|(&id, _)| id)
+            .collect();
+        for net_id in expired {
+            self.entities.remove(&net_id);
+            self.broadcast_reliable(Message::Despawned { net_id }, None);
+            self.log(now_us, format!("véhicule {net_id} supprimé : sans propriétaire depuis trop longtemps"));
+        }
+
+        // 3. Diffusion des états : proches à chaque tick, lointains 6 fois moins souvent.
+        let far_tick = self.tick_count.is_multiple_of(FAR_DIVIDER);
+        let near2 = self.cfg.near_distance_m * self.cfg.near_distance_m;
+        let positions: HashMap<ClientId, [f32; 3]> =
+            self.clients.values().filter_map(|c| self.player_pos(c.id).map(|p| (c.id, p))).collect();
+        for c in self.clients.values_mut() {
+            let me = positions.get(&c.id);
+            for (&net_id, e) in &self.entities {
+                let Some(s) = e.last_state else { continue };
+                if e.owner == Some(c.id) {
+                    continue;
+                }
+                let near = me.is_none_or(|p| (0..3).map(|i| (p[i] - s.pos[i]).powi(2)).sum::<f32>() <= near2);
+                // On n'envoie que les états nouveaux, sauf un rappel lointain périodique.
+                if (near && e.dirty) || far_tick {
+                    c.states_out.insert(net_id, s);
+                }
+            }
+        }
+        for e in self.entities.values_mut() {
+            e.dirty = false;
+        }
+
+        // 4. Assemblage des datagrammes.
+        let mut out = Vec::new();
+        for c in self.clients.values_mut() {
+            let mut reliable = c.tx.due(now_us, RELIABLE_PER_PACKET);
+            let mut acks = c.rx.take_acks();
+            let mut unreliable = std::mem::take(&mut c.unreliable_out);
+            unreliable.extend(c.pending_pongs.drain(..).map(|(client_time_us, server_recv_us)| Message::Pong {
+                client_time_us,
+                server_recv_us,
+                server_send_us: now_us,
+            }));
+            let mut states: Vec<EntityState> = std::mem::take(&mut c.states_out).into_values().collect();
+            loop {
+                let take = states.len().min(STATES_PER_PACKET);
+                if !states.is_empty() {
+                    unreliable.push(Message::States(states.drain(..take).collect()));
+                }
+                if reliable.is_empty() && acks.is_empty() && unreliable.is_empty() {
+                    break;
+                }
+                c.seq_out = c.seq_out.wrapping_add(1);
+                let p = Packet {
+                    protocol: PROTOCOL_VERSION,
+                    seq: c.seq_out,
+                    reliable: std::mem::take(&mut reliable),
+                    acks: std::mem::take(&mut acks),
+                    unreliable: std::mem::take(&mut unreliable),
+                };
+                match encode(&p) {
+                    Ok(bytes) => {
+                        c.stats.bytes_out += bytes.len() as u64;
+                        self.counters.bytes_out += bytes.len() as u64;
+                        out.push((c.addr, bytes));
+                    }
+                    Err(e) => {
+                        // Ne devrait pas arriver avec les limites ci-dessus : on le signale.
+                        self.counters.encode_errors += 1;
+                        tracing::warn!("paquet pour #{} non envoyé : {e}", c.id);
+                    }
+                }
+                if states.is_empty() {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Instantané pour le tableau de diagnostic.
+    pub fn diagnostics(&self, now_us: u64) -> Diagnostics {
+        diagnostics::collect(self, now_us)
+    }
+
+    pub fn player_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    pub fn entity_count(&self) -> usize {
+        self.entities.len()
+    }
+
+    /// Propriétaire actuel d'une entité (tests et diagnostic).
+    pub fn owner_of(&self, net_id: NetId) -> Option<Option<ClientId>> {
+        self.entities.get(&net_id).map(|e| e.owner)
+    }
+}

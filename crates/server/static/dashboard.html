@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>NonoVI — diagnostic réseau</title>
+<style>
+  :root { --bg:#111418; --panel:#1a1f26; --text:#e6e8eb; --muted:#8b95a1; --ok:#3fb950; --warn:#d29922; --bad:#f85149; }
+  body { margin:0; font:14px/1.4 system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:12px 20px; display:flex; gap:24px; align-items:baseline; border-bottom:1px solid #2a313a; }
+  header h1 { font-size:16px; margin:0; }
+  .kpi { color:var(--muted); } .kpi b { color:var(--text); font-size:18px; }
+  main { padding:16px 20px; display:grid; gap:16px; }
+  section { background:var(--panel); border-radius:6px; padding:12px 14px; overflow-x:auto; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:0 0 8px; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  th, td { text-align:right; padding:4px 8px; white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; border-bottom:1px solid #2a313a; }
+  th:first-child, td:first-child, td.l { text-align:left; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); font-weight:600; }
+  #status { margin-left:auto; }
+  ol { margin:0; padding-left:18px; color:var(--muted); } ol span { color:var(--text); }
+</style>
+</head>
+<body>
+<header>
+  <h1>NonoVI — diagnostic réseau</h1>
+  <span class="kpi">Joueurs <b id="players">–</b></span>
+  <span class="kpi">Entités <b id="entities">–</b></span>
+  <span class="kpi">Diffusion <b id="rate">–</b> Hz</span>
+  <span class="kpi">Débit sortant <b id="bw">–</b> kbit/s</span>
+  <span class="kpi">Erreurs de décodage <b id="decode">–</b></span>
+  <span id="status" class="warn">connexion…</span>
+</header>
+<main>
+  <section>
+    <h2>Connexions</h2>
+    <table id="clients"><thead><tr>
+      <th>Joueur</th><th>Adresse</th><th>Ping (ms)</th><th>Gigue (ms)</th><th>Perte (%)</th><th>Dernier paquet (ms)</th>
+      <th>États reçus/s</th><th>Délai interp. (ms)</th><th>Copies</th><th>Extrapolées</th><th>Figées</th>
+      <th>Écart max (m)</th><th>Recalages</th><th>Fiables en attente</th><th>Violations propriété</th><th>Rejets</th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>Entités</h2>
+    <table id="ents"><thead><tr>
+      <th>Id réseau</th><th>Type</th><th>Modèle</th><th>Propriétaire</th><th>Conducteur</th><th>Âge dernier état (ms)</th>
+      <th>États reçus/s</th><th>Vitesse (km/h)</th><th>Position</th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+  <section>
+    <h2>Événements</h2>
+    <ol id="events"></ol>
+  </section>
+</main>
+<script>
+// Seuils d'alerte : orange au-delà du premier, rouge au-delà du second.
+const T = {
+  rtt_ms: [100, 200], jitter_ms: [20, 50], loss_pct: [2, 10], last_heard_ms: [500, 3000],
+  extrapolating: [1, 3], stale: [1, 1], max_error_m: [2, 8], snaps: [1, 5], reliable_pending: [10, 50],
+  ownership_violations: [1, 10], rejected: [1, 10], last_state_age_ms: [200, 1000],
+};
+let prev = null, prevTime = 0;
+const fmt = (v, d = 0) => v === null || v === undefined ? '–' : Number(v).toFixed(d);
+function cell(tr, value, key, digits = 0, left = false) {
+  const td = document.createElement('td');
+  td.textContent = typeof value === 'number' || value === null || value === undefined ? fmt(value, digits) : String(value);
+  if (left) td.className = 'l';
+  const t = T[key];
+  if (t && typeof value === 'number') td.className += value >= t[1] ? ' bad' : value >= t[0] ? ' warn' : ' ok';
+  tr.appendChild(td);
+}
+function render(d) {
+  const now = performance.now(), dt = (now - prevTime) / 1000;
+  document.getElementById('players').textContent = `${d.players}/${d.max_players}`;
+  document.getElementById('entities').textContent = d.entities;
+  document.getElementById('rate').textContent = d.send_rate_hz;
+  document.getElementById('decode').textContent = d.decode_errors;
+  document.getElementById('bw').textContent = prev && dt > 0 ? fmt((d.bytes_out - prev.bytes_out) * 8 / 1000 / dt, 1) : '–';
+  const cb = document.querySelector('#clients tbody'); cb.replaceChildren();
+  for (const c of d.clients) {
+    const tr = document.createElement('tr');
+    const old = prev && prev.clients.find(x => x.id === c.id);
+    const sps = old && dt > 0 ? (c.states_in - old.states_in) / dt : null;
+    cell(tr, `${c.name} (#${c.id})`, null, 0, true); cell(tr, c.addr, null, 0, true);
+    cell(tr, c.rtt_ms, 'rtt_ms', 0); cell(tr, c.jitter_ms, 'jitter_ms', 1); cell(tr, c.loss_pct, 'loss_pct', 1);
+    cell(tr, c.last_heard_ms, 'last_heard_ms'); cell(tr, sps, null, 1); cell(tr, c.interp_delay_ms, null, 0);
+    cell(tr, c.remote_entities); cell(tr, c.extrapolating, 'extrapolating'); cell(tr, c.stale, 'stale');
+    cell(tr, c.max_error_m, 'max_error_m', 2); cell(tr, c.snaps, 'snaps'); cell(tr, c.reliable_pending, 'reliable_pending');
+    cell(tr, c.ownership_violations, 'ownership_violations'); cell(tr, c.rejected, 'rejected');
+    cb.appendChild(tr);
+  }
+  const eb = document.querySelector('#ents tbody'); eb.replaceChildren();
+  for (const e of d.entity_list) {
+    const tr = document.createElement('tr');
+    const old = prev && prev.entity_list.find(x => x.net_id === e.net_id);
+    const sps = old && dt > 0 ? (e.states_received - old.states_received) / dt : null;
+    cell(tr, e.net_id); cell(tr, e.kind, null, 0, true); cell(tr, e.model, null, 0, true);
+    cell(tr, e.owner === null ? 'aucun (figé)' : `#${e.owner}`, null, 0, true);
+    cell(tr, e.driver === null ? '–' : `#${e.driver}`, null, 0, true);
+    cell(tr, e.last_state_age_ms, 'last_state_age_ms'); cell(tr, sps, null, 1);
+    cell(tr, e.speed_ms === null ? null : e.speed_ms * 3.6, null, 0);
+    cell(tr, e.pos ? e.pos.map(v => v.toFixed(1)).join(', ') : '–', null, 0, true);
+    eb.appendChild(tr);
+  }
+  const ev = document.getElementById('events'); ev.replaceChildren();
+  for (const e of d.events.slice(0, 30)) {
+    const li = document.createElement('li');
+    li.append(`il y a ${(e.ago_ms / 1000).toFixed(1)} s — `);
+    const s = document.createElement('span'); s.textContent = e.text; li.appendChild(s);
+    ev.appendChild(li);
+  }
+  prev = d; prevTime = now;
+}
+async function poll() {
+  const st = document.getElementById('status');
+  try {
+    const r = await fetch('/api/diagnostics', { cache: 'no-store' });
+    render(await r.json());
+    st.textContent = 'en direct'; st.className = 'ok';
+  } catch (e) {
+    st.textContent = 'serveur injoignable'; st.className = 'bad';
+  }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body>
+</html>

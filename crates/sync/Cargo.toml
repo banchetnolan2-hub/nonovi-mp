@@ -1,0 +1,10 @@
+[package]
+name = "nonovi-sync"
+description = "Horloge, tampon de snapshots, interpolation et correction des copies distantes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nonovi-protocol.workspace = true
