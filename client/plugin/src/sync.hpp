@@ -53,7 +53,8 @@ private:
         uint64_t model = 0;
         Phase phase = Phase::LoadModel;
         double since_s = 0; // heure d'entrée dans la phase
-        int attempts = 0;   // créations tentées
+        int attempts = 0;   // essais de création (au plus kMaxAttempts)
+        bool fresh = true;  // vient d'entrer dans sa phase
         NativeHandle handle{};
         Vec3 spawn_pos{};
         bool frozen = false;

@@ -80,6 +80,10 @@ public:
     }
 
     // ---- modèles ---------------------------------------------------------------
+    [[nodiscard]] bool model_valid(uint64_t model) const
+    {
+        return vise::game::Streaming(inv_).is_model_valid(model);
+    }
     void request_model(uint64_t model) const { (void)vise::game::Streaming(inv_).request_model(model); }
     [[nodiscard]] bool model_loaded(uint64_t model) const
     {
