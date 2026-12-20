@@ -18,7 +18,7 @@ mod codec;
 mod messages;
 mod reliable;
 
-pub use codec::{decode, encode, CodecError, MAX_DATAGRAM};
+pub use codec::{decode, encode, encode_split, CodecError, Outbox, MAX_DATAGRAM, STATES_PER_DATAGRAM};
 pub use messages::*;
 pub use reliable::{ReliableReceiver, ReliableSender, RESEND_AFTER_US};
 
