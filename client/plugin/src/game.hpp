@@ -367,6 +367,68 @@ public:
         (void)vise::game::Weapon(inv_).equip(ped, weapon == 0 ? kUnarmed : weapon);
     }
 
+    // ---- gestes des personnages (actions.cpp) ------------------------------------------
+    // Lecture : natives PED::IS_PED_* du profil officiel VISE (natives.1.0.2.1.json,
+    // signature « h->b ») ; IS_PED_RAGDOLL et IS_PED_SHOOTING sont en plus
+    // vérifiées par désassemblage (natives-verified-1.0.2.1.md) et appelées en
+    // jeu (re-deep/outfits-and-peds-tasks §4, §5). try_call : une native que
+    // VISE coupe après une faute compte comme « non ».
+    struct PedActs {
+        bool jumping = false, climbing = false, ragdoll = false, melee = false, shooting = false;
+    };
+    [[nodiscard]] PedActs read_acts(NativeHandle ped) const
+    {
+        PedActs a;
+        if (!ped.valid())
+            return a;
+        auto yes = [&](uint64_t native) { return inv_.try_call<bool>(native, ped).value_or(false); };
+        a.jumping = yes(vise::natives::PED::IS_PED_JUMPING);
+        a.climbing = yes(vise::natives::PED::IS_PED_CLIMBING) || yes(vise::natives::PED::IS_PED_VAULTING);
+        a.ragdoll = yes(vise::natives::PED::IS_PED_RAGDOLL);
+        a.melee = yes(vise::natives::PED::IS_PED_PERFORMING_MELEE_ACTION);
+        a.shooting = yes(vise::natives::PED::IS_PED_SHOOTING);
+        return a;
+    }
+
+    // Direction de la caméra de jeu en degrés : x = inclinaison, z = cap
+    // (CAMERA::GET_GAMEPLAY_CAM_ROT, ordre 2, renvoie des radians en 1.0.2.1 :
+    // natives-verified-1.0.2.1.md et vise_game.hpp).
+    [[nodiscard]] Vec3 camera_rot_deg() const
+    {
+        const auto r = inv_.try_call<Vec3>(vise::natives::CAMERA::GET_GAMEPLAY_CAM_ROT, int32_t{2});
+        return r && finite(*r) ? scale(*r, kRadToDeg) : Vec3{};
+    }
+
+    // Saut et escalade : TASK::TASK_JUMP / TASK_CLIMB, « (Ped, BOOL) », le
+    // BOOL n'étant jamais lu en 1.0.2.1 (ragetools-diff-report.md).
+    void jump(NativeHandle ped) const { (void)inv_.invoke_void(vise::natives::TASK::TASK_JUMP, ped, false); }
+    void climb(NativeHandle ped) const { (void)inv_.invoke_void(vise::natives::TASK::TASK_CLIMB, ped, false); }
+
+    // Chute : PED::_REQUEST_RAGDOLL_FOR_PED avec la structure RagdollParams du
+    // SDK (vise_game.hpp, classe Ragdoll) ; le type « relax » est celui essayé
+    // en jeu (re-deep/outfits-and-peds-tasks §4).
+    bool ragdoll(NativeHandle ped, int32_t min_ms, int32_t max_ms) const
+    {
+        vise::game::RagdollParams p{};
+        p.type_hash = vise::game::Ragdoll::kTypeRelax;
+        p.min_time_ms = min_ms;
+        p.max_time_ms = max_ms;
+        return vise::game::Ragdoll(inv_).request(ped, p);
+    }
+
+    // Tir montré : MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS, signature
+    // « v3,v3,i32,b,u32,h,b,f32,b » (re-shards/ped-camera-world, corroborée).
+    // Essai en jeu documenté (re-deep/outfits-and-peds-tasks §5) : une balle
+    // sans propriétaire (référence nulle) part ; avec 0 dégât, tirée ~0,8 m
+    // hors du corps, elle montre le tir sans blesser. Arguments : départ,
+    // arrivée, dégâts 0, précision, arme, propriétaire nul, audible, vitesse
+    // (-1 : celle de l'arme, comme dans les versions précédentes), invisible non.
+    bool shoot_visual(Vec3 from, Vec3 to, uint32_t weapon) const
+    {
+        return inv_.invoke_void(vise::natives::MISC::SHOOT_SINGLE_BULLET_BETWEEN_COORDS, from, to, int32_t{0}, true,
+                                weapon, NativeHandle{}, true, -1.0f, false);
+    }
+
     // ---- voyage vers un autre joueur (menu F2) ----------------------------------------
     // Chargement du décor autour du point d'arrivée avant d'y placer le joueur :
     // LOAD_SCENE_START_SPHERE puis IS_LOAD_SCENE_LOADED, arrêt par LOAD_SCENE_STOP

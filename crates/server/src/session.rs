@@ -480,6 +480,19 @@ impl Server {
                 self.world = Some(w);
                 self.broadcast_reliable(Message::World(w), Some(me));
             }
+            Message::Action { net_id, action } => {
+                // Gestes d'un personnage : seul son propriétaire les annonce.
+                let Some(e) = self.entities.get(&net_id) else { return };
+                if e.owner != Some(me) || !matches!(e.kind, EntityKind::Player | EntityKind::AmbientPed) {
+                    return self.reject(from, format!("gestes de l'entité {net_id} sans en être propriétaire"), now_us);
+                }
+                let action = PedAction {
+                    flags: action.flags & PedAction::ALL,
+                    shots: action.shots.min(MAX_SHOTS_PER_ACTION),
+                    ..action
+                };
+                self.broadcast_reliable(Message::Action { net_id, action }, Some(me));
+            }
             Message::Bye => self.drop_client(from, "départ", now_us),
             // Messages serveur -> client reçus d'un client : ignorés.
             _ => self.reject(from, "message réservé au serveur".into(), now_us),

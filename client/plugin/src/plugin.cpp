@@ -49,6 +49,7 @@ struct Config {
     std::string password;
     bool hud = true;
     bool land_on_host = true;   // invité : placé à côté de l'hôte en arrivant
+    bool replay_shots = true;   // tirs des autres montrés sur leur copie
     uint32_t menu_key = VK_F2;  // « menu_key = F2 » (F1 à F12)
 };
 
@@ -156,6 +157,8 @@ Config read_config()
             cfg.hud = value != "0";
         else if (key == "land_on_host")
             cfg.land_on_host = value != "0";
+        else if (key == "replay_shots")
+            cfg.replay_shots = value != "0";
         else if (key == "menu_key") {
             // F1 à F12 ; toute autre valeur garde F2.
             if ((value.size() == 2 || value.size() == 3) && (value[0] == 'F' || value[0] == 'f')) {
@@ -184,6 +187,7 @@ void start()
     log_line("connexion à " + g.cfg.server + " sous le nom « " + g.cfg.name + " »");
     g.sync = std::make_unique<nonovi::Sync>(*g.game, g.client, log_line);
     g.sync->set_land_on_host(g.cfg.land_on_host);
+    g.sync->set_replay_shots(g.cfg.replay_shots);
 }
 
 // Création d'un véhicule par le jeu, signalée par VISE (thread du tick).

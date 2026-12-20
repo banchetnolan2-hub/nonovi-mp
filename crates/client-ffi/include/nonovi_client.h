@@ -52,8 +52,11 @@ enum {
     NV_EV_WORLD = 13,            /* heure et météo de l'hôte : values[0] = heure, values[1] =
                                     minute, net_id = météo précédente, local_ref = suivante,
                                     values[2] = transition (0 à 1) */
-    NV_EV_DISCONNECTED = 14      /* session perdue, reconnexion en cours : oublier tout ce qui
+    NV_EV_DISCONNECTED = 14,     /* session perdue, reconnexion en cours : oublier tout ce qui
                                     était partagé ou copié, puis tout repartager */
+    NV_EV_ACTION = 15            /* gestes du personnage distant net_id : local_ref = gestes
+                                    (NV_ACT_*) | tirs << 8, values[0] = inclinaison visée,
+                                    values[1] = cap visé (degrés) */
 };
 
 typedef struct nv_event {
@@ -136,6 +139,12 @@ void nv_set_outfit(nv_client *c, uint32_t local_ref, const uint64_t *items, uint
 void nv_set_passenger(nv_client *c, uint32_t local_ref, uint32_t vehicle, int32_t seat);
 /* Personnage possédé : arme en main (hachage du jeu, 0 : mains nues). Envoyé s'il change. */
 void nv_set_weapon(nv_client *c, uint32_t local_ref, uint32_t weapon);
+/* Gestes de mon personnage local_ref : combinaison de NV_ACT_*, tirs depuis
+ * le dernier envoi (au plus 4) et direction visée en degrés. À appeler quand
+ * les gestes changent ou après des tirs. */
+enum { NV_ACT_JUMP = 1, NV_ACT_CLIMB = 2, NV_ACT_RAGDOLL = 4, NV_ACT_MELEE = 8 };
+void nv_send_action(nv_client *c, uint32_t local_ref, uint32_t flags, uint32_t shots, float aim_pitch_deg,
+                    float aim_yaw_deg);
 /* Tenue du personnage distant : copie au plus cap éléments dans out, renvoie leur nombre. */
 uint32_t nv_remote_outfit(nv_client *c, uint32_t net_id, uint64_t *out, uint32_t cap);
 /* Coup porté à la copie du personnage distant net_id (points de vie perdus chez nous). */

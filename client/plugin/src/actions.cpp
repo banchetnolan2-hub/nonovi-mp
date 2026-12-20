@@ -1,0 +1,168 @@
+// Gestes des personnages : saut, escalade, chute, tirs.
+//
+// Demande de Nolan (20/12) : « mon ami voit pas mes animations ». Le jeu
+// n'offre aucun moyen documenté de lire l'animation exacte d'un personnage,
+// et copier sa pose os par os passerait par un crochet dans le moteur du jeu
+// (interdit par les règles du projet). Ce qu'on peut faire avec des natives
+// documentées : DEVINER le geste en cours chez le propriétaire, puis demander
+// au jeu de l'autre joueur de JOUER LE MÊME GESTE sur la copie, avec ses
+// propres animations.
+//
+//   Chez moi (à pied) : IS_PED_JUMPING, IS_PED_CLIMBING / IS_PED_VAULTING,
+//   IS_PED_RAGDOLL, IS_PED_PERFORMING_MELEE_ACTION et IS_PED_SHOOTING, lus à
+//   chaque image ; envoyés (message Action, fiable) quand ils changent, et
+//   les tirs au plus toutes les 0,1 s avec la direction de la caméra.
+//
+//   Chez les autres, sur la copie :
+//     saut      -> TASK_JUMP
+//     escalade  -> TASK_CLIMB
+//     chute     -> _REQUEST_RAGDOLL_FOR_PED (type « relax »), redemandée tant
+//                  qu'il est à terre chez lui
+//     tir       -> une balle sans dégâts et sans tireur, partie juste devant
+//                  la copie dans la direction visée (le bruit et la trace) ;
+//                  les vrais dégâts restent ceux transmis par le message Damage
+//     coup      -> rien : aucune native documentée ne fait donner un coup de
+//                  poing précis (TASK_PUT_PED_DIRECTLY_INTO_MELEE n'est pas
+//                  essayée en jeu d'après la doc VISE). Seulement noté au journal.
+//
+// Pendant un geste rejoué, la marche de la copie (play.cpp) ne relance pas sa
+// consigne, sinon elle couperait le saut ou l'escalade.
+#include "sync.hpp"
+
+#include <nonovi_client.h>
+
+#include <algorithm>
+#include <cmath>
+
+namespace nonovi {
+
+namespace {
+
+constexpr double kShotGap = 0.08;      // s : au plus un tir compté par 0,08 s (12/s)
+constexpr double kShotSend = 0.1;      // s : envoi groupé des tirs
+constexpr double kJumpTime = 1.2;      // s : durée laissée au saut rejoué
+constexpr double kClimbTime = 2.5;     // s : durée laissée à l'escalade rejouée
+constexpr double kRagdollRepeat = 3.0; // s : chute redemandée tant qu'il est à terre
+constexpr int32_t kRagdollMinMs = 1000;
+constexpr int32_t kRagdollMaxMs = 4000;
+constexpr float kMuzzle = 1.0f;        // m devant la copie : la balle ne la touche pas
+constexpr float kShotRange = 80.0f;    // m
+constexpr int kMaxShotsPerTick = 2;
+
+// Direction (cap et inclinaison du jeu, en degrés) -> vecteur unitaire. Cap 0 :
+// vers le nord (+y), sens inverse des aiguilles d'une montre (convention
+// GET_ENTITY_HEADING / GET_GAMEPLAY_CAM_ROT).
+Vec3 direction(float pitch_deg, float yaw_deg)
+{
+    const float p = pitch_deg * kDegToRad, y = yaw_deg * kDegToRad;
+    return {-std::sin(y) * std::cos(p), std::cos(y) * std::cos(p), std::sin(p)};
+}
+
+} // namespace
+
+void Sync::update_my_actions()
+{
+    if (my_ped_ref_ == 0 || !my_ped_.valid() || nv_net_id(client_, my_ped_ref_) == 0)
+        return;
+    uint32_t flags = 0;
+    bool shooting = false;
+    if (!game_.vehicle_of(my_ped_).valid()) { // à pied seulement
+        const Game::PedActs a = game_.read_acts(my_ped_);
+        const auto bit = [](bool on, uint32_t b) { return on ? b : 0u; };
+        flags = bit(a.jumping, NV_ACT_JUMP) | bit(a.climbing, NV_ACT_CLIMB) | bit(a.ragdoll, NV_ACT_RAGDOLL) |
+                bit(a.melee, NV_ACT_MELEE);
+        shooting = a.shooting;
+    }
+    // Un tir compté à chaque image où le jeu le signale, sans dépasser 12 par seconde.
+    if (shooting && (!shooting_before_ || now_s_ - last_shot_s_ >= kShotGap)) {
+        ++shots_unsent_;
+        last_shot_s_ = now_s_;
+    }
+    shooting_before_ = shooting;
+
+    const bool changed = flags != act_sent_;
+    const bool shots_due = shots_unsent_ > 0 && now_s_ - act_sent_s_ >= kShotSend;
+    if (!changed && !shots_due)
+        return;
+    const Vec3 cam = game_.camera_rot_deg();
+    nv_send_action(client_, my_ped_ref_, flags, static_cast<uint32_t>(shots_unsent_), cam.x, cam.z);
+    act_sent_ = flags;
+    act_sent_s_ = now_s_;
+    shots_unsent_ = 0;
+}
+
+void Sync::on_action(const nv_event& e)
+{
+    auto it = copies_.find(e.net_id);
+    if (it == copies_.end())
+        return;
+    Copy& c = it->second;
+    const uint32_t flags = e.local_ref & 0xFFu;
+    const int shots = static_cast<int>((e.local_ref >> 8) & 0xFFu);
+    c.act_new |= flags & ~c.act_flags; // gestes qui commencent
+    c.act_flags = flags;
+    if (shots > 0) {
+        c.shots_pending = std::min(c.shots_pending + shots, 8);
+        c.aim_pitch = e.values[0];
+        c.aim_yaw = e.values[1];
+    }
+}
+
+void Sync::replay_actions(Copy& c)
+{
+    if (c.phase != Phase::Live || !c.handle.valid())
+        return;
+    if (game_.vehicle_of(c.handle).valid()) { // assise : rien à rejouer
+        c.act_new = 0;
+        c.shots_pending = 0;
+        return;
+    }
+    const std::string who = "joueur n°" + std::to_string(c.owner);
+    if (c.act_new & NV_ACT_JUMP) {
+        game_.jump(c.handle);
+        c.act_until_s = std::max(c.act_until_s, now_s_ + kJumpTime);
+        ++acts_replayed_;
+    }
+    if (c.act_new & NV_ACT_CLIMB) {
+        game_.climb(c.handle);
+        c.act_until_s = std::max(c.act_until_s, now_s_ + kClimbTime);
+        ++acts_replayed_;
+    }
+    if (c.act_new & NV_ACT_MELEE && !melee_logged_) {
+        log(who + " donne un coup : pas de moyen documenté de le rejouer sur sa copie (noté une seule fois)");
+        melee_logged_ = true;
+    }
+    if ((c.act_flags & NV_ACT_RAGDOLL) && now_s_ - c.ragdoll_s >= kRagdollRepeat) {
+        const bool ok = game_.ragdoll(c.handle, kRagdollMinMs, kRagdollMaxMs);
+        c.ragdoll_s = now_s_;
+        ++acts_replayed_;
+        if (!ok && !ragdoll_logged_) {
+            log("chute de la copie du " + who + " refusée par le jeu (noté une seule fois)");
+            ragdoll_logged_ = true;
+        }
+    }
+    if (c.act_flags & NV_ACT_RAGDOLL)
+        c.act_until_s = std::max(c.act_until_s, now_s_ + 0.5); // à terre : pas de marche
+    c.act_new = 0;
+
+    // Tirs : la balle part 1 m devant la copie, vers où vise le joueur.
+    if (c.shots_pending > 0) {
+        const bool armed = c.weapon_held != 0;
+        if (replay_shots_ && armed) {
+            const Vec3 dir = direction(c.aim_pitch, c.aim_yaw);
+            const Vec3 body = game_.entity(c.handle).coords();
+            const Vec3 from{body.x + dir.x * kMuzzle, body.y + dir.y * kMuzzle, body.z + 0.5f + dir.z * kMuzzle};
+            const Vec3 to{from.x + dir.x * kShotRange, from.y + dir.y * kShotRange, from.z + dir.z * kShotRange};
+            game_.entity(c.handle).set_heading_rad(c.aim_yaw * kDegToRad); // tourné vers sa cible
+            const int n = std::min(c.shots_pending, kMaxShotsPerTick);
+            for (int i = 0; i < n; ++i)
+                if (game_.shoot_visual(from, to, c.weapon_held))
+                    ++shots_replayed_;
+            c.shots_pending -= n;
+        } else {
+            c.shots_pending = 0;
+        }
+    }
+}
+
+} // namespace nonovi

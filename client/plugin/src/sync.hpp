@@ -75,6 +75,7 @@ public:
     // d'atterrir automatiquement chez l'hôte en rejoignant la partie.
     void go_to_player(int32_t player_id);
     void set_land_on_host(bool on) { land_on_host_ = on; }
+    void set_replay_shots(bool on) { replay_shots_ = on; }
 
 private:
     // Étapes de création d'une copie (aucune n'attend : chaque tick avance d'un pas).
@@ -129,6 +130,13 @@ private:
         uint32_t weapon_wanted = 0;
         int weapon_gives = 0;
         double weapon_give_s = -100.0;
+        // Gestes reçus, à rejouer (actions.cpp).
+        uint32_t act_flags = 0;      // gestes en cours chez le propriétaire
+        uint32_t act_new = 0;        // gestes commencés, pas encore rejoués
+        int shots_pending = 0;       // tirs à montrer
+        float aim_pitch = 0, aim_yaw = 0;
+        double act_until_s = -100.0; // jusque-là, la marche laisse le geste se jouer
+        double ragdoll_s = -100.0;   // dernière chute demandée
     };
 
     struct Owned {
@@ -177,6 +185,10 @@ private:
     void update_my_weapon();
     void update_copy_weapon(Copy& c, const nv_remote_info& r);
     void drop_outfit(Copy& c) const;
+    // Gestes : saut, escalade, chute, tirs (actions.cpp).
+    void update_my_actions();
+    void on_action(const nv_event& e);
+    void replay_actions(Copy& c);
 
     // Voyage vers un autre joueur (travel.cpp).
     void update_travel();
@@ -247,6 +259,17 @@ private:
     std::map<int32_t, float> player_yaw_;      // id joueur -> cap reçu (degrés)
     int32_t host_id_ = -1;
     bool land_on_host_ = true;
+    bool replay_shots_ = true;     // nonovi.ini « replay_shots = 0 » : tirs non montrés
+    // Mes gestes (actions.cpp).
+    uint32_t act_sent_ = 0;        // derniers gestes envoyés
+    int shots_unsent_ = 0;         // tirs pas encore envoyés
+    double act_sent_s_ = -100.0;
+    bool shooting_before_ = false; // IS_PED_SHOOTING à l'image précédente
+    double last_shot_s_ = -100.0;
+    bool melee_logged_ = false;
+    bool ragdoll_logged_ = false;
+    int acts_replayed_ = 0;        // gestes rejoués depuis le dernier état (journal)
+    int shots_replayed_ = 0;
     bool landed_ = false;          // déjà atterri chez l'hôte depuis le lancement du jeu
     enum class Travel { None, Loading, Settling } travel_ = Travel::None;
     int32_t travel_to_ = -1;

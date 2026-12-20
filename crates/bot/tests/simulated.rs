@@ -826,3 +826,49 @@ fn expelled_host_reconnects_and_everything_resyncs() {
     assert!(e < 1.5, "Bob voit Alice à {e:.2} m");
     assert_eq!(alice.host, bob.host, "les deux sont d'accord sur l'hôte");
 }
+
+/// Gestes : le saut et les tirs d'Alice arrivent chez Bob, dans l'ordre et
+/// malgré les pertes ; Bob ne peut pas annoncer de gestes pour le personnage
+/// d'Alice.
+#[test]
+fn jumps_and_shots_reach_the_other_player() {
+    let mut sim = Sim::new(Link { latency_us: 40_000, jitter_us: 10_000, loss: 0.10 }, 47);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let me = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    sim.run(1_000_000, &mut |i, c, t| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(me, pos, rot, vel);
+        }
+    });
+    let me_net = sim.clients[0].1.net_id(me).unwrap();
+    let jump = PedAction { flags: PedAction::JUMP, shots: 0, aim_pitch: 0.0, aim_yaw: 90.0 };
+    let fire = PedAction { flags: 0, shots: 9, aim_pitch: -5.0, aim_yaw: 45.0 };
+    sim.clients[0].1.send_action(me, jump);
+    sim.clients[0].1.send_action(me, fire);
+    // Bob essaie d'annoncer un geste du personnage d'Alice.
+    sim.clients[1].1.send_raw(Message::Action { net_id: me_net, action: jump });
+    sim.run(2_000_000, &mut |_, _, _| {});
+
+    let got: Vec<PedAction> = sim.clients[1]
+        .1
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Action { net_id, action } if *net_id == me_net => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(got.len(), 2, "Bob reçoit les deux gestes d'Alice, une seule fois chacun");
+    assert_eq!(got[0], jump);
+    assert_eq!(got[1].shots, MAX_SHOTS_PER_ACTION, "les tirs sont plafonnés par le serveur");
+    assert_eq!(got[1].aim_yaw, 45.0);
+    assert!(sim.clients[1].1.events.iter().any(|e| matches!(e, Event::Rejected(w) if w.contains("gestes"))));
+    assert!(
+        !sim.clients[0].1.events.iter().any(|e| matches!(e, Event::Action { .. })),
+        "Alice ne reçoit pas ses propres gestes, ni ceux annoncés à sa place"
+    );
+}

@@ -77,6 +77,7 @@ void Sync::update_play()
     update_my_health();
     update_my_outfit();
     update_my_weapon();
+    update_my_actions();
     update_proximity_ownership();
     update_drivers();
 }
@@ -201,6 +202,7 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
 
     update_copy_outfit(net_id, c, r);
     update_copy_weapon(c, r);
+    replay_actions(c);
 
     // Visible : rappelé toutes les 2 s (le jeu peut le recacher, et c'est peu coûteux).
     if (now_s_ - c.shown_s >= 2.0) {
@@ -248,6 +250,10 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
 {
     const float d = dist(here, target);
     const float speed = flat_speed(cmd.vel);
+    // Un geste rejoué (saut, escalade, chute) est en cours : une consigne de
+    // marche l'interromprait. On ne recale que si la copie est trop loin.
+    if (now_s_ < c.act_until_s && d <= kWalkSnap)
+        return;
     if (walk_disabled_ || d > kWalkSnap) {
         if (!walk_disabled_)
             ++ped_snaps_;
