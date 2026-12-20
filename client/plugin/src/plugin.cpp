@@ -6,7 +6,8 @@
 //   - Sync (sync.cpp) : lit mes entités dans le jeu, crée et pilote les copies
 //     des entités des autres ;
 //   - ce fichier : chargement par VISE, configuration (nonovi.ini), journal
-//     (nonovi-client.log + vise.log) et affichage de diagnostic (touche F7).
+//     (nonovi-client.log + vise.log), affichage de diagnostic (touche F7) et
+//     menu (touche F2 : aller vers un joueur, atterrir chez l'hôte).
 //
 // Les natives ne sont appelées que depuis le tick de script ; l'affichage,
 // dessiné par un autre thread, lit une copie protégée par un verrou.
@@ -26,7 +27,9 @@
 
 #include <nonovi_client.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -45,6 +48,16 @@ struct Config {
     std::string name = "Joueur";
     std::string password;
     bool hud = true;
+    bool land_on_host = true;   // invité : placé à côté de l'hôte en arrivant
+    uint32_t menu_key = VK_F2;  // « menu_key = F2 » (F1 à F12)
+};
+
+// Une ligne du menu F2.
+struct MenuRow {
+    enum class Kind { GoTo, LandToggle, HudToggle, Close } kind;
+    std::string label;
+    int32_t player = -1;
+    bool enabled = true;
 };
 
 struct State {
@@ -61,6 +74,11 @@ struct State {
     bool started = false;
 
     std::atomic<bool> hud_visible{true};
+    // Menu F2 : touches lues sur le thread de la fenêtre, actions faites dans le tick.
+    std::atomic<bool> menu_open{false};
+    std::atomic<int> menu_sel{0};
+    std::atomic<int32_t> pending_go_to{-1};
+    std::atomic<int> pending_land{-1}; // -1 : rien, 0 ou 1 : nouveau choix
     std::mutex hud_mutex;
     nonovi::HudSnapshot hud;
 };
@@ -136,6 +154,16 @@ Config read_config()
             cfg.password = value;
         else if (key == "hud")
             cfg.hud = value != "0";
+        else if (key == "land_on_host")
+            cfg.land_on_host = value != "0";
+        else if (key == "menu_key") {
+            // F1 à F12 ; toute autre valeur garde F2.
+            if ((value.size() == 2 || value.size() == 3) && (value[0] == 'F' || value[0] == 'f')) {
+                const int n = std::atoi(value.c_str() + 1);
+                if (n >= 1 && n <= 12)
+                    cfg.menu_key = VK_F1 + static_cast<uint32_t>(n - 1);
+            }
+        }
     }
     return cfg;
 }
@@ -155,6 +183,7 @@ void start()
     }
     log_line("connexion à " + g.cfg.server + " sous le nom « " + g.cfg.name + " »");
     g.sync = std::make_unique<nonovi::Sync>(*g.game, g.client, log_line);
+    g.sync->set_land_on_host(g.cfg.land_on_host);
 }
 
 // Création d'un véhicule par le jeu, signalée par VISE (thread du tick).
@@ -177,6 +206,13 @@ void VISE_CALL on_tick(void*, double dt)
         }
         if (!g.sync)
             return;
+        if (const int land = g.pending_land.exchange(-1); land >= 0) {
+            g.sync->set_land_on_host(land == 1);
+            log_line(land == 1 ? "menu : atterrir chez l'hôte en arrivant activé"
+                               : "menu : atterrir chez l'hôte en arrivant désactivé");
+        }
+        if (const int32_t to = g.pending_go_to.exchange(-1); to >= 0)
+            g.sync->go_to_player(to);
         g.sync->tick(dt);
         auto snap = g.sync->snapshot();
         std::lock_guard lock(g.hud_mutex);
@@ -195,15 +231,153 @@ void text(const vise_draw_api_v1* d, float x, float y, const std::string& s, flo
     d->draw_text(d->ctx, x, y, vise::view(s), 1.0f, r, gr, b, 1.0f, VISE_TEXT_ALIGN_LEFT);
 }
 
+// ---- menu F2 ---------------------------------------------------------------------
+
+std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s)
+{
+    std::vector<MenuRow> rows;
+    char buf[160];
+    for (const auto& p : s.players) {
+        if (p.me)
+            continue;
+        const char* host = p.host ? " (hôte)" : "";
+        if (p.located)
+            std::snprintf(buf, sizeof buf, "Aller vers %s%s   à %.0f m", p.name.c_str(), host, p.dist_m);
+        else
+            std::snprintf(buf, sizeof buf, "Aller vers %s%s   (position pas encore reçue)", p.name.c_str(), host);
+        rows.push_back({MenuRow::Kind::GoTo, buf, p.id, p.located});
+    }
+    if (rows.empty())
+        rows.push_back({MenuRow::Kind::GoTo, "Personne d'autre dans la partie pour l'instant", -1, false});
+    rows.push_back({MenuRow::Kind::LandToggle,
+                    std::string("Atterrir chez l'hôte en arrivant : ") + (s.land_on_host ? "OUI" : "NON")});
+    rows.push_back({MenuRow::Kind::HudToggle,
+                    std::string("Diagnostic (F7) : ") + (g.hud_visible.load() ? "affiché" : "masqué")});
+    rows.push_back({MenuRow::Kind::Close, "Fermer le menu"});
+    return rows;
+}
+
+void draw_menu(const vise_draw_api_v1* d, const nonovi::HudSnapshot& s)
+{
+    const auto rows = menu_rows(s);
+    const int sel = std::clamp(g.menu_sel.load(), 0, static_cast<int>(rows.size()) - 1);
+    std::vector<std::pair<std::string, int>> head; // texte, couleur
+    head.emplace_back("NonoVI : menu", 1);
+    const auto& st = s.status;
+    char buf[160];
+    if (!st.connected)
+        head.emplace_back("pas connecté au serveur", 2);
+    else {
+        std::snprintf(buf, sizeof buf, "%s   ping %.0f ms   %zu joueur(s)",
+                      s.role == 1 ? "je suis l'hôte" : s.role == 2 ? "je suis dans le monde de l'hôte" : "connecté",
+                      st.rtt_ms, s.players.size());
+        head.emplace_back(buf, 0);
+    }
+    if (!s.travel.empty())
+        head.emplace_back(s.travel, 2);
+
+    const float scale = 1.25f;
+    float w = 0, h = 0;
+    d->measure_text(d->ctx, vise::view("Ag"), scale, &w, &h);
+    const float line_h = (h > 0 ? h : 20.0f) + 6.0f;
+    const float box_w = 640.0f;
+    const float total = line_h * static_cast<float>(head.size() + rows.size() + 2);
+    const float x = std::max(20.0f, d->viewport_width * 0.5f - box_w * 0.5f);
+    float y = std::max(20.0f, d->viewport_height * 0.30f);
+    d->draw_rect(d->ctx, x - 14, y - 10, box_w + 28, total + 20, 0.02f, 0.02f, 0.06f, 0.85f, 8);
+    for (const auto& [t, c] : head) {
+        const float r = c == 1 ? 0.55f : c == 2 ? 1.0f : 0.85f;
+        const float gr = c == 1 ? 0.95f : c == 2 ? 0.8f : 0.85f;
+        const float b = c == 1 ? 0.55f : c == 2 ? 0.35f : 0.85f;
+        d->draw_text(d->ctx, x, y, vise::view(t), scale, r, gr, b, 1.0f, VISE_TEXT_ALIGN_LEFT);
+        y += line_h;
+    }
+    y += line_h * 0.5f;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const bool on = static_cast<int>(i) == sel;
+        if (on)
+            d->draw_rect(d->ctx, x - 6, y - 3, box_w + 12, line_h, 0.95f, 0.35f, 0.65f, 0.85f, 4);
+        const float a = rows[i].enabled ? 1.0f : 0.5f;
+        d->draw_text(d->ctx, x, y, vise::view(rows[i].label), scale, 1, 1, 1, a, VISE_TEXT_ALIGN_LEFT);
+        y += line_h;
+    }
+    y += line_h * 0.5f;
+    d->draw_text(d->ctx, x, y, vise::view("Flèches haut/bas : choisir   Entrée : valider   F2 : fermer"), 1.0f, 0.7f,
+                 0.7f, 0.7f, 1.0f, VISE_TEXT_ALIGN_LEFT);
+}
+
+// Thread de la fenêtre : pas de native, seulement des drapeaux lus par le tick.
+void menu_key(uint32_t vk)
+{
+    std::vector<MenuRow> rows;
+    {
+        std::lock_guard lock(g.hud_mutex);
+        rows = menu_rows(g.hud);
+    }
+    const int n = static_cast<int>(rows.size());
+    int sel = std::clamp(g.menu_sel.load(), 0, n - 1);
+    switch (vk) {
+    case VK_UP:
+    case VK_NUMPAD8:
+        g.menu_sel = (sel + n - 1) % n;
+        break;
+    case VK_DOWN:
+    case VK_NUMPAD2:
+        g.menu_sel = (sel + 1) % n;
+        break;
+    case VK_BACK:
+        g.menu_open = false;
+        break;
+    case VK_RETURN:
+    case VK_NUMPAD5: {
+        const MenuRow& r = rows[static_cast<size_t>(sel)];
+        switch (r.kind) {
+        case MenuRow::Kind::GoTo:
+            if (r.enabled && r.player >= 0) {
+                g.pending_go_to = r.player;
+                g.menu_open = false; // on ferme pour voir l'arrivée
+            }
+            break;
+        case MenuRow::Kind::LandToggle: {
+            bool now_on = true;
+            {
+                std::lock_guard lock(g.hud_mutex);
+                now_on = !g.hud.land_on_host;
+                g.hud.land_on_host = now_on; // affiché tout de suite, appliqué au tick
+            }
+            g.pending_land = now_on ? 1 : 0;
+            break;
+        }
+        case MenuRow::Kind::HudToggle:
+            g.hud_visible = !g.hud_visible.load();
+            break;
+        case MenuRow::Kind::Close:
+            g.menu_open = false;
+            break;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
 {
-    if (!d || !g.hud_visible.load())
+    if (!d)
+        return;
+    const bool menu = g.menu_open.load();
+    if (!menu && !g.hud_visible.load())
         return;
     nonovi::HudSnapshot s;
     {
         std::lock_guard lock(g.hud_mutex);
         s = g.hud;
     }
+    if (menu)
+        draw_menu(d, s);
+    if (!g.hud_visible.load())
+        return;
     const auto& st = s.status;
     char buf[160];
     std::vector<std::pair<std::string, int>> lines; // texte, couleur (0 normal, 1 bon, 2 alerte)
@@ -257,9 +431,17 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
 
 void VISE_CALL on_key(void*, uint32_t vk, int32_t down, uint32_t mods)
 {
-    // Pas de native ici (thread de la fenêtre) : on bascule seulement un drapeau.
-    if (vk == kHudKey && down && !(mods & VISE_KEY_MOD_REPEAT))
+    // Pas de native ici (thread de la fenêtre) : on bascule seulement des drapeaux.
+    if (!down)
+        return;
+    const bool repeat = (mods & VISE_KEY_MOD_REPEAT) != 0;
+    if (vk == kHudKey && !repeat)
         g.hud_visible = !g.hud_visible.load();
+    else if (vk == g.cfg.menu_key && !repeat) {
+        g.menu_open = !g.menu_open.load();
+        g.menu_sel = 0;
+    } else if (g.menu_open.load())
+        menu_key(vk); // la répétition est permise pour défiler
 }
 
 } // namespace
@@ -291,7 +473,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         if (!api.has_events() ||
             api.subscribe_event("vise:vehicle_spawn", &on_vehicle_spawn, nullptr, &g.spawn_event_handle) != VISE_OK)
             log_line("événements de VISE indisponibles : en hôte, seul le trafic trouvé par recherche sera partagé");
-        log_line("chargé (F7 : afficher ou masquer le diagnostic)");
+        if (api.has_keyboard())
+            log_line("chargé (F2 : menu, F7 : afficher ou masquer le diagnostic)");
+        else
+            log_line("chargé, mais VISE n'offre pas le clavier : ni menu F2 ni touche F7");
         return VISE_OK;
     } catch (...) {
         return VISE_ERR_INTERNAL;

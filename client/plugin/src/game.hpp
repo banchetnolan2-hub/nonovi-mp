@@ -258,6 +258,26 @@ public:
     }
     void stop_tasks(NativeHandle ped) const { (void)vise::game::Task(inv_).clear_ped_tasks(ped); }
 
+    // ---- voyage vers un autre joueur (menu F2) ----------------------------------------
+    // Chargement du décor autour du point d'arrivée avant d'y placer le joueur :
+    // LOAD_SCENE_START_SPHERE puis IS_LOAD_SCENE_LOADED, arrêt par LOAD_SCENE_STOP
+    // (vise_game.hpp, classe Streaming : LOAD_SCENE classique absent en 1.0.2.1).
+    [[nodiscard]] bool switch_in_progress() const
+    {
+        return vise::game::Streaming(inv_).is_player_switch_in_progress();
+    }
+    bool start_load_scene(Vec3 pos, float radius) const
+    {
+        return vise::game::Streaming(inv_).load_scene_start_sphere(pos, radius);
+    }
+    [[nodiscard]] bool load_scene_loaded() const { return vise::game::Streaming(inv_).is_load_scene_loaded(); }
+    void stop_load_scene() const { (void)vise::game::Streaming(inv_).load_scene_stop(); }
+    void request_collision(Vec3 pos) const { (void)vise::game::Streaming(inv_).request_collision_at_coord(pos); }
+    // Hauteur du sol sous un point (rien si le décor n'est pas chargé).
+    [[nodiscard]] std::optional<float> ground_z(Vec3 probe) const { return vise::game::World(inv_).get_ground_z(probe); }
+    // Place l'entité (mon personnage, ou la voiture que je conduis) au point, cap en degrés.
+    bool teleport(NativeHandle h, Vec3 pos, float yaw_deg) const { return entity(h).teleport(pos, yaw_deg * kDegToRad); }
+
     // ---- santé ----------------------------------------------------------------------------
     [[nodiscard]] int32_t health(NativeHandle h) const { return entity(h).health(); }
     [[nodiscard]] int32_t max_health(NativeHandle h) const { return entity(h).max_health(); }

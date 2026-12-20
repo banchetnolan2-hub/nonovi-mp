@@ -24,6 +24,16 @@
 
 namespace nonovi {
 
+// Un joueur de la partie, pour le menu F2.
+struct PlayerEntry {
+    int32_t id = -1;
+    std::string name;
+    bool me = false;
+    bool host = false;
+    bool located = false; // position connue (on peut aller vers lui)
+    float dist_m = 0;     // distance depuis moi
+};
+
 // Ce que l'affichage de diagnostic montre, copié à chaque tick.
 struct HudSnapshot {
     nv_status status{};
@@ -36,6 +46,10 @@ struct HudSnapshot {
     int spawn_events = 0; // créations de véhicules signalées par VISE (hôte)
     int removed = 0;      // voitures et piétons du jeu retirés (invité)
     std::vector<std::string> recent; // derniers messages du journal
+    // Menu F2.
+    std::vector<PlayerEntry> players;
+    std::string travel;         // voyage en cours ou dernier résultat
+    bool land_on_host = true;   // invité : atterrir chez l'hôte en arrivant
 };
 
 class Sync {
@@ -53,6 +67,11 @@ public:
     // vient d'être créé par le jeu. Chez l'hôte, c'est ainsi qu'on découvre le trafic.
     void on_vehicle_spawn_event(std::string_view payload_json);
     [[nodiscard]] HudSnapshot snapshot() const;
+
+    // Menu F2 (appelés depuis le tick) : aller à côté d'un joueur, et choix
+    // d'atterrir automatiquement chez l'hôte en rejoignant la partie.
+    void go_to_player(int32_t player_id);
+    void set_land_on_host(bool on) { land_on_host_ = on; }
 
 private:
     // Étapes de création d'une copie (aucune n'attend : chaque tick avance d'un pas).
@@ -128,6 +147,11 @@ private:
     void on_world(const nv_event& e);
     void drop_driver(Copy& c) const;
 
+    // Voyage vers un autre joueur (travel.cpp).
+    void update_travel();
+    void start_travel(int32_t player_id, bool automatic);
+    [[nodiscard]] std::string player_name(int32_t id) const;
+
     void handle_events();
     void log_status();
     void update_mine(double dt_s);
@@ -181,6 +205,20 @@ private:
     bool walk_disabled_ = false;  // la marche par consigne ne marche pas : retour au placement
     int walk_failures_ = 0;
     std::map<int32_t, Vec3> player_pos_; // id joueur -> position de sa copie (ou la mienne)
+
+    // Menu F2 et voyage (travel.cpp).
+    std::map<int32_t, std::string> names_;     // id joueur -> pseudo
+    std::map<int32_t, Vec3> player_target_;    // id joueur -> dernière position reçue du réseau
+    std::map<int32_t, float> player_yaw_;      // id joueur -> cap reçu (degrés)
+    int32_t host_id_ = -1;
+    bool land_on_host_ = true;
+    bool landed_ = false;          // déjà atterri chez l'hôte depuis le lancement du jeu
+    enum class Travel { None, Loading, Settling } travel_ = Travel::None;
+    int32_t travel_to_ = -1;
+    double travel_since_s_ = 0;
+    Vec3 travel_dest_{};
+    std::string travel_text_;
+    std::vector<PlayerEntry> players_; // liste du menu, refaite à chaque tick
 };
 
 } // namespace nonovi
