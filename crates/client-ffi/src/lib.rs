@@ -45,6 +45,7 @@ impl NvVec3 {
 pub const NV_KIND_PLAYER: i32 = 0;
 pub const NV_KIND_VEHICLE: i32 = 1;
 pub const NV_KIND_AMBIENT: i32 = 2;
+pub const NV_KIND_AMBIENT_PED: i32 = 3;
 pub const NV_CMD_NONE: i32 = 0;
 pub const NV_CMD_STEER: i32 = 1;
 pub const NV_CMD_SNAP: i32 = 2;
@@ -89,6 +90,8 @@ pub struct NvRemoteInfo {
     /// Personnage passager : véhicule (identifiant réseau, 0 : aucun) et place (0 = premier passager).
     pub passenger_of: u32,
     pub passenger_seat: i32,
+    /// Personnage : arme en main (hachage du jeu, 0 : mains nues).
+    pub weapon: u32,
 }
 
 #[repr(C)]
@@ -156,6 +159,7 @@ fn kind_to_c(k: EntityKind) -> i32 {
         EntityKind::Player => NV_KIND_PLAYER,
         EntityKind::Vehicle => NV_KIND_VEHICLE,
         EntityKind::Ambient => NV_KIND_AMBIENT,
+        EntityKind::AmbientPed => NV_KIND_AMBIENT_PED,
     }
 }
 
@@ -259,6 +263,7 @@ pub unsafe extern "C" fn nv_spawn(c: *mut NvClient, kind: i32, model: u64) -> u3
         let kind = match kind {
             NV_KIND_VEHICLE => EntityKind::Vehicle,
             NV_KIND_AMBIENT => EntityKind::Ambient,
+            NV_KIND_AMBIENT_PED => EntityKind::AmbientPed,
             _ => EntityKind::Player,
         };
         c.udp.client.spawn(kind, model)
@@ -352,6 +357,16 @@ pub unsafe extern "C" fn nv_set_passenger(c: *mut NvClient, local_ref: u32, vehi
     })
 }
 
+/// Personnage possédé : arme en main (hachage du jeu, 0 : mains nues).
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_weapon(c: *mut NvClient, local_ref: u32, weapon: u32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.set_info(local_ref, |i| i.weapon = weapon);
+        }
+    })
+}
+
 /// Tenue du personnage distant `net_id` : copie au plus `cap` éléments dans
 /// `out` et renvoie leur nombre total (0 si inconnue).
 #[no_mangle]
@@ -432,6 +447,7 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             outfit_count: r.info.outfit.len() as u32,
             passenger_of: r.info.passenger_of.map_or(0, |(v, _)| v),
             passenger_seat: r.info.passenger_of.map_or(-1, |(_, s)| i32::from(s)),
+            weapon: r.info.weapon,
         };
         1
     })

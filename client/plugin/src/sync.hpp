@@ -24,6 +24,9 @@
 
 namespace nonovi {
 
+inline bool is_vehicle_kind(int32_t k) { return k == NV_KIND_VEHICLE || k == NV_KIND_AMBIENT; }
+inline bool is_ambient_kind(int32_t k) { return k == NV_KIND_AMBIENT || k == NV_KIND_AMBIENT_PED; }
+
 // Un joueur de la partie, pour le menu F2.
 struct PlayerEntry {
     int32_t id = -1;
@@ -121,6 +124,11 @@ private:
         // Marche : dernière consigne envoyée (play.cpp).
         Vec3 walk_aim{};
         double seat_try_s = -100.0; // dernier essai pour l'asseoir dans un véhicule
+        // Arme en main (weapons.cpp).
+        uint32_t weapon_held = 0;
+        uint32_t weapon_wanted = 0;
+        int weapon_gives = 0;
+        double weapon_give_s = -100.0;
     };
 
     struct Owned {
@@ -146,6 +154,7 @@ private:
     bool remove_world_vehicle(NativeHandle veh);
     bool remove_world_ped(NativeHandle ped);
     void share_ambient(NativeHandle veh, uint64_t model);
+    void share_peds(Vec3 me);
     [[nodiscard]] int traffic_count() const;
 
     // Partie jouable à deux (play.cpp).
@@ -155,6 +164,8 @@ private:
     void update_proximity_ownership();
     void update_drivers();
     void update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd);
+    void update_ped_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd);
+    void walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target);
     void on_damaged(float amount, int32_t from);
     void on_world(const nv_event& e);
     void drop_driver(Copy& c) const;
@@ -162,6 +173,9 @@ private:
     // Vêtements (outfit.cpp).
     void update_my_outfit();
     void update_copy_outfit(uint32_t net_id, Copy& c, const nv_remote_info& r);
+    // Arme en main (weapons.cpp).
+    void update_my_weapon();
+    void update_copy_weapon(Copy& c, const nv_remote_info& r);
     void drop_outfit(Copy& c) const;
 
     // Voyage vers un autre joueur (travel.cpp).
@@ -245,6 +259,8 @@ private:
     double outfit_read_s_ = -100.0;
     std::vector<uint64_t> my_outfit_;
     uint32_t outfit_ref_ = 0;
+    double weapon_read_s_ = -100.0;
+    bool peds_logged_ = false;
     uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;

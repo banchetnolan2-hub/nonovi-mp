@@ -49,6 +49,7 @@ const char* kind_name(int32_t kind)
     switch (kind) {
     case NV_KIND_VEHICLE: return "véhicule";
     case NV_KIND_AMBIENT: return "trafic";
+    case NV_KIND_AMBIENT_PED: return "passant";
     default: return "joueur";
     }
 }
@@ -210,7 +211,7 @@ void Sync::handle_events()
                 o.puppet_driver = c.driver; // le conducteur reste assis, sans IA
                 owned_[e.local_ref] = o;
                 copies_.erase(it);
-                if (o.kind != NV_KIND_AMBIENT)
+                if (!is_ambient_kind(o.kind))
                     log("je deviens propriétaire du véhicule " + std::to_string(e.net_id));
             } else {
                 // Aucune copie locale à reprendre : on rend l'entité plutôt que de la laisser figée.
@@ -231,7 +232,7 @@ void Sync::handle_events()
                 c.dphase = c.driver.valid() ? Copy::Driver::Live : Copy::Driver::None;
                 copies_[e.net_id] = c;
                 owned_.erase(it);
-                if (c.kind != NV_KIND_AMBIENT) // le trafic change souvent de main : pas de message
+                if (!is_ambient_kind(c.kind)) // le trafic change souvent de main : pas de message
                     log("le véhicule " + std::to_string(e.net_id) + " est maintenant piloté par un autre joueur");
             }
             break;
@@ -322,7 +323,7 @@ void Sync::update_mine(double dt_s)
         if (!game_.exists(o.handle)) {
             game_.remove(o.puppet_driver);
             nv_despawn(client_, ref);
-            if (o.kind != NV_KIND_AMBIENT) // le trafic disparaît souvent : pas de message
+            if (!is_ambient_kind(o.kind)) // le trafic disparaît souvent : pas de message
                 log("mon véhicule " + std::to_string(ref) + " n'existe plus dans le jeu : retiré");
             it = owned_.erase(it);
             continue;
@@ -331,7 +332,7 @@ void Sync::update_mine(double dt_s)
         const auto k = game_.read(o.handle);
         o.unused_s = driving_this ? 0 : o.unused_s + dt_s;
         // Le trafic de l'hôte a sa propre règle de portée (host_world.cpp).
-        if (o.kind != NV_KIND_AMBIENT && o.unused_s > kUnusedShareTime && dist(k.pos, me.pos) > kUnusedShareDistance) {
+        if (!is_ambient_kind(o.kind) && o.unused_s > kUnusedShareTime && dist(k.pos, me.pos) > kUnusedShareDistance) {
             game_.remove(o.puppet_driver);
             nv_despawn(client_, ref);
             log("mon véhicule " + std::to_string(ref) + " est loin et inutilisé : plus partagé");
@@ -449,7 +450,7 @@ void Sync::update_copies(double)
         if (r.net_id == 0)
             continue;
         alive.insert(r.net_id);
-        if (r.kind != NV_KIND_PLAYER && r.driver >= 0)
+        if (is_vehicle_kind(r.kind) && r.driver >= 0)
             vehicle_driven_by[r.driver] = r.net_id;
     }
 
@@ -515,6 +516,10 @@ void Sync::update_copies(double)
             continue;
         }
 
+        if (c.kind == NV_KIND_AMBIENT_PED) {
+            update_ped_copy(r.net_id, c, r, cmd);
+            continue;
+        }
         if (c.kind == NV_KIND_PLAYER) {
             // Au volant d'un véhicule distant : on l'assoit dans la copie de ce véhicule.
             NativeHandle seat_in{};
@@ -581,7 +586,7 @@ void Sync::update_copies(double)
 // chargement du modèle).
 void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
 {
-    const bool vehicle = c.kind != NV_KIND_PLAYER;
+    const bool vehicle = is_vehicle_kind(c.kind);
     const double in_phase = now_s_ - c.since_s;
     const std::string who = std::string(kind_name(c.kind)) + " " + std::to_string(net_id);
 
@@ -652,11 +657,13 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
             // Point sur la carte pour les joueurs seulement. Vu en jeu (20/12) :
             // un point par voiture du trafic couvrait la carte de l'invité de
             // dizaines de points roses qui cachaient celui du joueur.
-            if (!vehicle)
+            if (c.kind == NV_KIND_PLAYER)
                 c.marker = game_.add_marker(c.marker_pos);
             set_phase(c, Phase::Live);
             if (vehicle)
                 log("copie " + who + " créée (recherche flags=" + std::to_string(flags) + ")");
+            else if (c.kind == NV_KIND_AMBIENT_PED)
+                ; // des dizaines de passants : pas de message pour chacun
             else
                 log("copie " + who + " créée" +
                     (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
