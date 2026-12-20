@@ -11,7 +11,7 @@
 
 pub mod udp;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nonovi_protocol::*;
 use nonovi_sync::*;
@@ -95,6 +95,9 @@ pub struct Client {
     pub counters: Counters,
     late_states: u16,
     unreliable_out: Vec<Message>,
+    /// Entités retirées avant que le serveur ait donné leur identifiant :
+    /// on les retire dès que l'identifiant arrive.
+    despawn_pending: HashSet<u32>,
 }
 
 impl Client {
@@ -121,6 +124,7 @@ impl Client {
             counters: Counters::default(),
             late_states: 0,
             unreliable_out: Vec::new(),
+            despawn_pending: HashSet::new(),
         };
         c.tx.push(Message::Hello { protocol: PROTOCOL_VERSION, name: c.name.clone(), password: c.password.clone() });
         c
@@ -157,8 +161,14 @@ impl Client {
     }
 
     pub fn despawn(&mut self, local_ref: u32) {
-        if let Some(Some(net_id)) = self.owned.remove(&local_ref) {
-            self.tx.push(Message::Despawn { net_id });
+        match self.owned.remove(&local_ref) {
+            Some(Some(net_id)) => self.tx.push(Message::Despawn { net_id }),
+            // Le serveur n'a pas encore répondu : sans ce suivi, l'entité y resterait
+            // pour toujours (et un second personnage serait refusé).
+            Some(None) => {
+                self.despawn_pending.insert(local_ref);
+            }
+            None => {}
         }
         self.owned_states.remove(&local_ref);
     }
@@ -221,7 +231,11 @@ impl Client {
             Message::PlayerLeft { client_id } => self.events.push(Event::PlayerLeft(client_id)),
             Message::Spawned { net_id, kind, model, owner, local_ref } => {
                 if let Some(r) = local_ref {
-                    self.owned.insert(r, Some(net_id));
+                    if self.despawn_pending.remove(&r) {
+                        self.tx.push(Message::Despawn { net_id });
+                    } else {
+                        self.owned.insert(r, Some(net_id));
+                    }
                 } else if owner != self.id {
                     self.remotes.entry(net_id).or_insert(Remote {
                         kind,
@@ -417,5 +431,35 @@ impl Client {
         self.seq += 1;
         let p = Packet { protocol: PROTOCOL_VERSION, seq: self.seq, reliable, acks, unreliable };
         encode(&p).map(|b| vec![b]).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn welcome(c: &mut Client) {
+        c.on_message(Message::Welcome { client_id: 1, server_time_us: 0, send_rate_hz: 30 }, 0);
+    }
+
+    /// Bug vu en jeu : une entité retirée avant la réponse du serveur restait chez lui.
+    #[test]
+    fn despawn_before_spawned_reply_is_sent_once_the_id_arrives() {
+        let mut c = Client::new("Nolan", "");
+        welcome(&mut c);
+        let r = c.spawn(EntityKind::Player, 7);
+        c.despawn(r);
+        c.tx.due(0, 16); // la demande de création part
+        let model = 7;
+        c.on_message(
+            Message::Spawned { net_id: 42, kind: EntityKind::Player, model, owner: Some(1), local_ref: Some(r) },
+            0,
+        );
+        assert_eq!(c.net_id(r), None, "l'entité retirée ne redevient pas la nôtre");
+        let sent = c.tx.due(1_000_000, 16);
+        assert!(
+            sent.iter().any(|(_, m)| matches!(m, Message::Despawn { net_id: 42 })),
+            "le retrait doit partir dès que l'identifiant est connu : {sent:?}"
+        );
     }
 }

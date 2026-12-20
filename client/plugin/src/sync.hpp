@@ -88,6 +88,8 @@ private:
     int32_t my_id_ = -1;
     uint32_t my_ped_ref_ = 0;
     uint64_t my_ped_model_ = 0;
+    uint64_t seen_model_ = 0;       // dernier modèle lu pour mon personnage
+    double seen_model_since_s_ = 0; // depuis quand
     NativeHandle my_ped_{};
     std::map<uint32_t, Owned> owned_;  // local_ref -> véhicule possédé
     std::map<uint32_t, Copy> copies_;  // net_id -> copie d'une entité distante
