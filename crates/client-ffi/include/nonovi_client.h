@@ -73,6 +73,7 @@ typedef struct nv_remote_info {
     uint64_t driver_model; /* trafic : modèle du conducteur IA chez le propriétaire, 0 sinon */
     float health;   /* personnage : santé de 0 à 1 */
     int32_t dead;   /* personnage : 1 s'il est mort chez son propriétaire */
+    uint32_t outfit_count; /* personnage : éléments de sa tenue (0 : inconnue), voir nv_remote_outfit */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -123,6 +124,12 @@ void nv_take_ownership(nv_client *c, uint32_t net_id);
 void nv_set_driver_model(nv_client *c, uint32_t local_ref, uint64_t model);
 /* Personnage possédé : santé (0 à 1) et mort (0 ou 1). Envoyé seulement s'il change. */
 void nv_set_health(nv_client *c, uint32_t local_ref, float health, int32_t dead);
+/* Personnage possédé : vêtements portés (éléments de collection de tenue :
+ * kit dans les 32 bits bas, variante dans les hauts ; 64 au plus). Envoyé
+ * seulement s'ils changent. */
+void nv_set_outfit(nv_client *c, uint32_t local_ref, const uint64_t *items, uint32_t n);
+/* Tenue du personnage distant : copie au plus cap éléments dans out, renvoie leur nombre. */
+uint32_t nv_remote_outfit(nv_client *c, uint32_t net_id, uint64_t *out, uint32_t cap);
 /* Coup porté à la copie du personnage distant net_id (points de vie perdus chez nous). */
 void nv_damage(nv_client *c, uint32_t net_id, float amount);
 /* Hôte : heure (0-23, 0-59) et météo (hachages, transition 0 à 1) de son monde. */

@@ -428,6 +428,7 @@ impl Server {
                         now_us,
                     );
                 }
+                info.outfit.truncate(MAX_OUTFIT_ITEMS); // un paquet doit rester sous MAX_DATAGRAM
                 info.version = e.info.version + 1;
                 e.info = info.clone();
                 self.broadcast_reliable(Message::VehicleChanged { net_id, info }, Some(me));

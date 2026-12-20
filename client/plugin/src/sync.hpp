@@ -109,6 +109,17 @@ private:
         Vec3 walk_check_pos{};        // contrôle : la consigne fait-elle avancer ?
         double walk_check_s = -1.0;
         Vec3 walk_check_target{};
+        // Vêtements de la copie d'un personnage (outfit.cpp).
+        std::vector<uint64_t> outfit_applied; // tenue déjà mise sur la copie
+        std::vector<uint64_t> outfit_loading; // tenue en cours de chargement
+        int32_t outfit_coll = -1;             // collection en cours (-1 : aucune)
+        NativeHandle outfit_req{};
+        bool outfit_req_ready = false;
+        double outfit_since_s = 0;
+        double outfit_next_s = 0;  // prochain essai permis
+        int outfit_tries = 0;      // échecs pour la tenue voulue
+        // Marche : dernière consigne envoyée (play.cpp).
+        Vec3 walk_aim{};
     };
 
     struct Owned {
@@ -146,6 +157,11 @@ private:
     void on_damaged(float amount, int32_t from);
     void on_world(const nv_event& e);
     void drop_driver(Copy& c) const;
+
+    // Vêtements (outfit.cpp).
+    void update_my_outfit();
+    void update_copy_outfit(uint32_t net_id, Copy& c, const nv_remote_info& r);
+    void drop_outfit(Copy& c) const;
 
     // Voyage vers un autre joueur (travel.cpp).
     void update_travel();
@@ -219,6 +235,13 @@ private:
     Vec3 travel_dest_{};
     std::string travel_text_;
     std::vector<PlayerEntry> players_; // liste du menu, refaite à chaque tick
+
+    // Vêtements (outfit.cpp).
+    double outfit_read_s_ = -100.0;
+    std::vector<uint64_t> my_outfit_;
+    uint32_t outfit_ref_ = 0; // personnage dont my_outfit_ est la tenue
+    bool outfit_unavailable_logged_ = false;
+    int ped_snaps_ = 0; // recalages des personnages copiés depuis le dernier état (play.cpp)
 };
 
 } // namespace nonovi

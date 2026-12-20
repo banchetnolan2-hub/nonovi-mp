@@ -49,6 +49,10 @@ public:
             create_vehicle_ = h;
         if (host.resolve_native_name("VISE::_CREATE_PED", &h) == VISE_OK)
             create_ped_ = h;
+        if (host.resolve_native_name("VISE::_LOAD_OUTFIT_COLLECTION", &h) == VISE_OK)
+            load_outfit_ = h;
+        if (host.resolve_native_name("VISE::_GET_OUTFIT_COLLECTION_ITEM", &h) == VISE_OK)
+            outfit_item_ = h;
     }
 
     [[nodiscard]] bool ready() const { return inv_.ready(); }
@@ -257,6 +261,80 @@ public:
                                c[5], c[6], c[7], c[8], c[9]);
     }
     void stop_tasks(NativeHandle ped) const { (void)vise::game::Task(inv_).clear_ped_tasks(ped); }
+
+    // ---- vêtements ---------------------------------------------------------------------
+    // Recette de la doc VISE (luau-cookbook « Dressing a Ped From an Outfit
+    // Collection » et « Dressing a Ped in a Model's Outfit », essayée en jeu
+    // 1.0.2.1) : la tenue d'un ped se copie dans une collection, dont VISE lit
+    // les éléments un par un ; de l'autre côté, on remplit une collection avec
+    // ces éléments, VISE la fait charger, puis le jeu l'applique au ped.
+    [[nodiscard]] bool can_share_outfits() const { return load_outfit_.has_value() && outfit_item_.has_value(); }
+
+    // Éléments de la tenue portée par le ped (vide si illisible).
+    [[nodiscard]] std::vector<uint64_t> read_outfit(NativeHandle ped, size_t max_items) const
+    {
+        std::vector<uint64_t> items;
+        if (!outfit_item_ || !ped.valid())
+            return items;
+        const auto coll = inv_.try_call<int32_t>(vise::natives::MISC::_REQUEST_OUTFIT_COLLECTION);
+        if (!coll || *coll == -1)
+            return items;
+        const auto copied = inv_.try_call<bool>(vise::natives::MISC::_COPY_PED_OUTFIT_TO_COLLECTION, ped, *coll);
+        if (copied && *copied) {
+            for (int32_t i = 0; i < static_cast<int32_t>(max_items); ++i) {
+                const auto item = inv_.try_call<uint64_t>(*outfit_item_, *coll, i);
+                if (!item || *item == 0)
+                    break; // 0 : après le dernier élément
+                items.push_back(*item);
+            }
+        }
+        (void)inv_.invoke_void(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, *coll);
+        return items;
+    }
+
+    // Nouvelle collection remplie avec les éléments ; *accepted = éléments pris
+    // (le jeu refuse ceux dont il n'a pas chargé le vêtement). -1 si échec.
+    [[nodiscard]] int32_t make_outfit(const std::vector<uint64_t>& items, int* accepted) const
+    {
+        *accepted = 0;
+        const auto coll = inv_.try_call<int32_t>(vise::natives::MISC::_REQUEST_OUTFIT_COLLECTION);
+        if (!coll || *coll == -1)
+            return -1;
+        for (const uint64_t item : items) {
+            const auto ok = inv_.try_call<bool>(vise::natives::MISC::_INSERT_OUTFIT_COLLECTION_ITEM, *coll, item);
+            if (ok && *ok)
+                ++*accepted;
+        }
+        return *coll;
+    }
+    // Demande au jeu de charger la collection (native de VISE).
+    [[nodiscard]] bool load_outfit(int32_t coll) const
+    {
+        if (!load_outfit_)
+            return false;
+        const auto ok = inv_.try_call<bool>(*load_outfit_, coll);
+        return ok && *ok;
+    }
+    // Demande d'apparence de la collection chargée (lue une seule fois, comme
+    // dans l'exemple de la doc : 12 octets portés dans une valeur de 16).
+    [[nodiscard]] std::optional<NativeHandle> outfit_request(int32_t coll) const
+    {
+        return inv_.try_call<NativeHandle>(vise::natives::MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION, coll);
+    }
+    [[nodiscard]] bool outfit_loaded(NativeHandle req) const
+    {
+        const auto ok = inv_.try_call<bool>(vise::natives::MISC::_HAS_OUTFIT_REQUEST_LOADED, req);
+        return ok && *ok;
+    }
+    void apply_outfit(NativeHandle ped, NativeHandle req) const
+    {
+        (void)inv_.try_call<bool>(vise::natives::INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED, ped, req, false);
+    }
+    void release_outfit(int32_t coll) const
+    {
+        if (coll != -1)
+            (void)inv_.invoke_void(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, coll);
+    }
 
     // ---- voyage vers un autre joueur (menu F2) ----------------------------------------
     // Chargement du décor autour du point d'arrivée avant d'y placer le joueur :
@@ -482,6 +560,8 @@ private:
     vise::game::NativeInvoker inv_;
     std::optional<uint64_t> create_vehicle_;
     std::optional<uint64_t> create_ped_;
+    std::optional<uint64_t> load_outfit_;  // VISE::_LOAD_OUTFIT_COLLECTION
+    std::optional<uint64_t> outfit_item_;  // VISE::_GET_OUTFIT_COLLECTION_ITEM
 };
 
 } // namespace nonovi
