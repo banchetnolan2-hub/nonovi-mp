@@ -19,13 +19,24 @@ struct Args {
     /// le tableau affiche les adresses IP des joueurs.
     #[arg(long, default_value = "127.0.0.1:7879")]
     diag: SocketAddr,
-    #[arg(long, default_value = "")]
-    password: String,
+    /// Mot de passe des joueurs. Sans cette option : celui de `nonovi.ini`
+    /// à côté du serveur, sinon aucun.
+    #[arg(long)]
+    password: Option<String>,
     #[arg(long, default_value_t = 16)]
     max_players: usize,
     /// Fréquence de diffusion des états (Hz).
     #[arg(long, default_value_t = 30)]
     rate: u16,
+}
+
+/// Mot de passe lu dans `nonovi.ini` à côté du programme (ligne `password=`).
+/// Le kit de l'hôte y range le même mot de passe que celui du jeu : serveur
+/// et bot le trouvent seuls, même lancés d'un double-clic sans option.
+fn password_from_ini() -> Option<String> {
+    let path = std::env::current_exe().ok()?.parent()?.join("nonovi.ini");
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|l| l.trim().strip_prefix("password=").map(|p| p.trim().to_string()))
 }
 
 const DASHBOARD: &str = include_str!("../static/dashboard.html");
@@ -35,12 +46,14 @@ fn main() -> std::io::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let args = Args::parse();
-    let cfg = Config {
-        password: args.password,
-        max_players: args.max_players,
-        send_rate_hz: args.rate.clamp(1, 60),
-        ..Config::default()
-    };
+    let password = args.password.or_else(password_from_ini).unwrap_or_default();
+    if password.is_empty() {
+        tracing::info!("aucun mot de passe : tout le monde peut rejoindre");
+    } else {
+        tracing::info!("mot de passe activé ({} caractères)", password.chars().count());
+    }
+    let cfg =
+        Config { password, max_players: args.max_players, send_rate_hz: args.rate.clamp(1, 60), ..Config::default() };
     let tick = Duration::from_micros(1_000_000 / u64::from(cfg.send_rate_hz));
     let mut server = Server::new(cfg);
 

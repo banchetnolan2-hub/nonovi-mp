@@ -9,6 +9,8 @@
 //      recalage, gel).
 #pragma once
 
+#include <chrono>
+
 #include "game.hpp"
 
 #include <nonovi_client.h>
@@ -126,6 +128,7 @@ private:
     void drop_driver(Copy& c) const;
 
     void handle_events();
+    void log_status();
     void update_mine(double dt_s);
     void update_copies(double dt_s);
     void advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg);
@@ -139,6 +142,8 @@ private:
     nv_client* client_;
     Logger logger_;
     double now_s_ = 0;
+    double status_logged_s_ = 0;
+    std::chrono::steady_clock::time_point last_wall_{};
 
     int32_t my_id_ = -1;
     uint32_t my_ped_ref_ = 0;

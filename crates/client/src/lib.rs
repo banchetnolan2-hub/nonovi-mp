@@ -11,7 +11,17 @@
 
 pub mod udp;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Sans rien recevoir du serveur pendant ce temps (jeu non en pause), la
+/// session est considérée perdue et le client se reconnecte.
+pub const LINK_LOST_US: u64 = 5_000_000;
+/// Un écart plus grand entre deux appels à `tick` veut dire que le jeu était
+/// en pause (chargement, fenêtre en arrière-plan) : ce n'est pas la faute du réseau.
+const PAUSE_US: u64 = 1_000_000;
+
+/// Identifiants retirés dont on se souvient (≈ 2 h de trafic renouvelé en ville).
+const MAX_TOMBSTONES: usize = 16_384;
 
 use nonovi_protocol::*;
 use nonovi_sync::*;
@@ -40,6 +50,10 @@ pub struct Remote {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Connected(ClientId),
+    /// Plus rien reçu du serveur depuis [`LINK_LOST_US`] : la session est
+    /// perdue, une nouvelle connexion commence. Tout ce qui était partagé ou
+    /// copié doit être oublié et partagé de nouveau.
+    Disconnected,
     Refused(RefuseReason),
     PlayerJoined(ClientId, String),
     PlayerLeft(ClientId),
@@ -115,6 +129,17 @@ pub struct Client {
     /// Entités retirées avant que le serveur ait donné leur identifiant :
     /// on les retire dès que l'identifiant arrive.
     despawn_pending: HashSet<u32>,
+    /// Entités déjà retirées. Les messages fiables peuvent arriver dans le
+    /// désordre : un `Spawned` retransmis qui arrive après son `Despawned`
+    /// recréait une copie fantôme pour toujours. Le serveur ne réutilise
+    /// jamais un identifiant, on peut donc les ignorer sans risque.
+    tombstones: HashSet<NetId>,
+    tombstone_order: VecDeque<NetId>,
+    /// Changement de propriétaire reçu avant la création de l'entité.
+    early_owner: HashMap<NetId, Option<ClientId>>,
+    /// Dernier datagramme reçu du serveur, dernier appel à `tick`.
+    last_recv_us: u64,
+    last_tick_us: u64,
     /// État discret de chaque entité possédée (conducteur, santé…).
     owned_info: HashMap<u32, VehicleInfo>,
     /// État discret modifié avant que le serveur ait donné l'identifiant.
@@ -152,11 +177,35 @@ impl Client {
             packets_too_big: 0,
             unreliable_out: Vec::new(),
             despawn_pending: HashSet::new(),
+            tombstones: HashSet::new(),
+            tombstone_order: VecDeque::new(),
+            early_owner: HashMap::new(),
+            last_recv_us: 0,
+            last_tick_us: 0,
             owned_info: HashMap::new(),
             info_pending: HashSet::new(),
             early_info: HashMap::new(),
         };
         c.tx.push(Message::Hello { protocol: PROTOCOL_VERSION, name: c.name.clone(), password: c.password.clone() });
+        c
+    }
+
+    /// Vrai si la session est perdue : connecté, mais plus rien reçu du
+    /// serveur depuis [`LINK_LOST_US`]. Il faut alors repartir de
+    /// [`Client::fresh_session`] (sur un nouveau socket).
+    pub fn link_lost(&self, local_us: u64) -> bool {
+        self.is_connected() && local_us.saturating_sub(self.last_recv_us) > LINK_LOST_US
+    }
+
+    /// Nouveau client pour se reconnecter : même nom et mot de passe, les
+    /// références locales continuent (jamais réutilisées), et l'événement
+    /// [`Event::Disconnected`] prévient le jeu.
+    pub fn fresh_session(&self) -> Client {
+        let mut c = Client::new(&self.name, &self.password);
+        c.next_local_ref = self.next_local_ref;
+        c.counters = self.counters;
+        c.packets_too_big = self.packets_too_big;
+        c.events.push(Event::Disconnected);
         c
     }
 
@@ -269,6 +318,7 @@ impl Client {
 
     pub fn handle(&mut self, bytes: &[u8], local_us: u64) {
         let Ok(p) = decode(bytes) else { return };
+        self.last_recv_us = local_us;
         self.tx.ack(&p.acks);
         let mut msgs = Vec::new();
         for (id, m) in p.reliable {
@@ -317,7 +367,8 @@ impl Client {
                             }
                         }
                     }
-                } else if owner != self.id {
+                } else if owner != self.id && !self.tombstones.contains(&net_id) {
+                    let owner = self.early_owner.remove(&net_id).unwrap_or(owner);
                     self.remotes.entry(net_id).or_insert(Remote {
                         kind,
                         model,
@@ -332,6 +383,15 @@ impl Client {
             Message::Despawned { net_id } => {
                 self.remotes.remove(&net_id);
                 self.early_info.remove(&net_id);
+                self.early_owner.remove(&net_id);
+                if self.tombstones.insert(net_id) {
+                    self.tombstone_order.push_back(net_id);
+                    if self.tombstone_order.len() > MAX_TOMBSTONES {
+                        if let Some(old) = self.tombstone_order.pop_front() {
+                            self.tombstones.remove(&old);
+                        }
+                    }
+                }
                 self.owned.retain(|_, n| *n != Some(net_id));
                 self.events.push(Event::Despawned(net_id));
             }
@@ -365,6 +425,9 @@ impl Client {
                         net_id,
                         Remote { kind, model: 0, owner, buffer: SnapshotBuffer::default(), puppet: None, info },
                     );
+                } else if !self.tombstones.contains(&net_id) && owner != self.id {
+                    // Arrivé avant la création de l'entité : appliqué à sa création.
+                    self.early_owner.insert(net_id, owner);
                 }
                 self.events.push(Event::OwnerChanged { net_id, owner });
             }
@@ -373,7 +436,7 @@ impl Client {
                     if info.version > r.info.version {
                         r.info = info;
                     }
-                } else if !self.owned.values().any(|n| *n == Some(net_id)) {
+                } else if !self.tombstones.contains(&net_id) && !self.owned.values().any(|n| *n == Some(net_id)) {
                     let e = self.early_info.entry(net_id).or_default();
                     if info.version > e.version {
                         *e = info;
@@ -485,6 +548,11 @@ impl Client {
 
     /// À appeler à chaque image du jeu. Renvoie les datagrammes à envoyer au serveur.
     pub fn tick(&mut self, local_us: u64) -> Vec<Vec<u8>> {
+        if self.last_tick_us != 0 && local_us.saturating_sub(self.last_tick_us) > PAUSE_US {
+            // Le jeu était en pause : on laisse au serveur le temps de répondre.
+            self.last_recv_us = local_us;
+        }
+        self.last_tick_us = local_us;
         let mut unreliable = std::mem::take(&mut self.unreliable_out);
         let mut states = Vec::new();
         if self.is_connected() {

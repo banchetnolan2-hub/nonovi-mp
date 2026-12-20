@@ -36,6 +36,9 @@ struct Sim {
     queue: BinaryHeap<Reverse<InFlight>>,
     order: u64,
     next_server_tick: u64,
+    /// Client dont les envois n'arrivent plus au serveur (jeu figé, réseau coupé).
+    mute: Option<usize>,
+    reconnects: u32,
 }
 
 impl Sim {
@@ -49,6 +52,8 @@ impl Sim {
             queue: BinaryHeap::new(),
             order: 0,
             next_server_tick: 0,
+            mute: None,
+            reconnects: 0,
         }
     }
 
@@ -97,14 +102,23 @@ impl Sim {
                 let t = self.now as f64 / 1e6;
                 let mut out = Vec::new();
                 for (i, (addr, c)) in self.clients.iter_mut().enumerate() {
+                    if c.link_lost(self.now) {
+                        // Comme UdpClient : nouveau port, nouvelle session.
+                        self.reconnects += 1;
+                        *addr = format!("10.0.{}.{}:50000", 2 + self.reconnects, i + 1).parse().unwrap();
+                        *c = c.fresh_session();
+                    }
                     drive(i, c, t);
                     c.step_puppets(self.now, FRAME_US as f32 / 1e6);
                     for b in c.tick(self.now) {
                         out.push((*addr, b));
                     }
                 }
+                let muted = self.mute.map(|i| self.clients[i].0);
                 for (from, b) in out {
-                    self.send(from, server, b);
+                    if Some(from) != muted {
+                        self.send(from, server, b);
+                    }
                 }
             }
             self.now += STEP_US;
@@ -449,4 +463,229 @@ fn guest_joins_busy_host_and_sees_everything() {
     let seen = bob.remotes[&alice_net].buffer.latest().map(|s| s.pos).unwrap();
     let (real, _, _) = circle(0).at(sim.now as f64 / 1e6);
     assert!(dist(seen, real) < 5.0, "Bob voit l'hôte où il est : écart {}", dist(seen, real));
+}
+
+/// Endurance : une partie à deux d'une minute sur une connexion Internet
+/// moyenne (40 ms, gigue 30 ms, 3 % de perte). L'hôte conduit avec 40 voitures
+/// du trafic qu'il renouvelle deux fois par seconde (comme en jeu en roulant en
+/// ville) ; l'invité conduit à côté. À la fin, chacun voit exactement les
+/// entités de l'autre, au bon endroit, sans paquet perdu pour cause de taille.
+#[test]
+fn two_player_minute_with_churning_traffic() {
+    for seed in [99, 7, 2024] {
+        soak(Link { latency_us: 40_000, jitter_us: 30_000, loss: 0.03 }, seed, 1.5);
+    }
+}
+
+/// Même partie sur une très mauvaise connexion (120 ms, gigue 80 ms, 10 % de
+/// perte) : tout finit par arriver, sans fantôme, avec une erreur plus grande.
+#[test]
+fn two_player_minute_on_a_bad_connection() {
+    soak(Link { latency_us: 120_000, jitter_us: 80_000, loss: 0.10 }, 5, 6.0);
+}
+
+fn soak(link: Link, seed: u64, tolerance_m: f32) {
+    let mut sim = Sim::new(link, seed);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let ring =
+        |k: u64| Circle { center: [10.0 * (k % 12) as f32, 15.0 * (k % 5) as f32, 30.0], radius: 20.0, speed: 15.0 };
+    let a_ped = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let a_car = sim.clients[0].1.spawn(EntityKind::Vehicle, 2);
+    let b_ped = sim.clients[1].1.spawn(EntityKind::Player, 1);
+    let b_car = sim.clients[1].1.spawn(EntityKind::Vehicle, 2);
+    let mut next_k = 0u64;
+    let mut cars: Vec<(u32, u64)> = Vec::new();
+    for _ in 0..40 {
+        cars.push((sim.clients[0].1.spawn(EntityKind::Ambient, 100 + next_k), next_k));
+        next_k += 1;
+    }
+    let me = Circle { center: [0.0, 0.0, 30.0], radius: 30.0, speed: 20.0 };
+    let you = Circle { center: [5.0, 5.0, 30.0], radius: 25.0, speed: 18.0 };
+    for _step in 0..120 {
+        // Renouvellement : la plus vieille voiture sort, une nouvelle entre (avec conducteur).
+        let (old, _) = cars.remove(0);
+        sim.clients[0].1.despawn(old);
+        let r = sim.clients[0].1.spawn(EntityKind::Ambient, 100 + next_k);
+        sim.clients[0].1.set_info(r, |i| i.driver_model = 0xD00D);
+        cars.push((r, next_k));
+        next_k += 1;
+        let snapshot = cars.clone();
+        sim.run(500_000, &mut |i, c, t| {
+            if i == 0 {
+                let (p, r, v) = me.at(t);
+                c.set_owned_state(a_ped, p, r, v);
+                c.set_owned_state(a_car, p, r, v);
+                for (car, k) in &snapshot {
+                    let (p, r, v) = ring(*k).at(t);
+                    c.set_owned_state(*car, p, r, v);
+                }
+            } else {
+                let (p, r, v) = you.at(t);
+                c.set_owned_state(b_ped, p, r, v);
+                c.set_owned_state(b_car, p, r, v);
+            }
+        });
+    }
+    // Laisse le canal fiable finir les derniers retraits.
+    let snapshot = cars.clone();
+    sim.run(2_000_000, &mut |i, c, t| {
+        if i == 0 {
+            for (car, k) in &snapshot {
+                let (p, r, v) = ring(*k).at(t);
+                c.set_owned_state(*car, p, r, v);
+            }
+            let (p, r, v) = me.at(t);
+            c.set_owned_state(a_ped, p, r, v);
+            c.set_owned_state(a_car, p, r, v);
+        } else {
+            let (p, r, v) = you.at(t);
+            c.set_owned_state(b_ped, p, r, v);
+            c.set_owned_state(b_car, p, r, v);
+        }
+    });
+
+    let (alice, bob) = (&sim.clients[0].1, &sim.clients[1].1);
+    assert!(alice.is_connected() && bob.is_connected(), "personne n'a été déconnecté");
+    assert_eq!(alice.packets_too_big + bob.packets_too_big, 0);
+    assert_eq!(sim.server.diagnostics(sim.now).encode_errors, 0);
+    // Exactement les mêmes entités des deux côtés : ni fantôme, ni manquante.
+    let alice_ids: std::collections::BTreeSet<_> = alice.owned.values().flatten().copied().collect();
+    let bob_ids: std::collections::BTreeSet<_> = bob.owned.values().flatten().copied().collect();
+    assert_eq!(alice_ids.len(), 42);
+    assert_eq!(
+        bob.remotes.keys().copied().collect::<std::collections::BTreeSet<_>>(),
+        alice_ids,
+        "Bob voit tout le monde d'Alice"
+    );
+    assert_eq!(alice.remotes.keys().copied().collect::<std::collections::BTreeSet<_>>(), bob_ids, "Alice voit Bob");
+    assert_eq!(sim.server.entity_count(), 44, "aucune entité oubliée sur le serveur");
+    // Positions : copies interpolées comparées à la vérité au même instant serveur.
+    let t = bob.render_time(sim.now);
+    let ts = t as f64 / 1e6;
+    let mut worst = 0.0f32;
+    for (car, k) in &cars {
+        let net = alice.net_id(*car).unwrap();
+        let s = bob.remotes[&net].buffer.sample(t).expect("états reçus");
+        worst = worst.max(dist(s.pos, ring(*k).at(ts).0));
+    }
+    let s = bob.remotes[&alice.net_id(a_ped).unwrap()].buffer.sample(t).unwrap();
+    worst = worst.max(dist(s.pos, me.at(ts).0));
+    let ta = alice.render_time(sim.now);
+    let s = alice.remotes[&bob.net_id(b_ped).unwrap()].buffer.sample(ta).unwrap();
+    let back = dist(s.pos, you.at(ta as f64 / 1e6).0);
+    assert!(worst < tolerance_m, "graine {seed} : Bob voit les entités d'Alice à {worst:.2} m (max {tolerance_m})");
+    assert!(back < tolerance_m, "graine {seed} : Alice voit Bob à {back:.2} m (max {tolerance_m})");
+    // Le conducteur des nouvelles voitures est connu de Bob.
+    let last = alice.net_id(cars.last().unwrap().0).unwrap();
+    assert_eq!(bob.remotes[&last].info.driver_model, 0xD00D);
+}
+
+/// Passage de voitures du trafic de l'hôte à l'invité et retour, sur une
+/// connexion avec perte : à chaque instant une voiture a un seul pilote, et à
+/// la fin tout le monde est d'accord sur qui possède quoi.
+#[test]
+fn traffic_goes_to_guest_and_back_on_lossy_link() {
+    let mut sim = Sim::new(Link { latency_us: 50_000, jitter_us: 40_000, loss: 0.05 }, 3);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let ring = |k: usize| Circle { center: [8.0 * k as f32, 0.0, 30.0], radius: 15.0, speed: 12.0 };
+    let refs: Vec<u32> = (0..20).map(|k| sim.clients[0].1.spawn(EntityKind::Ambient, 300 + k as u64)).collect();
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let nets: Vec<NetId> = refs.iter().map(|r| sim.clients[0].1.net_id(*r).unwrap()).collect();
+    let k_of: std::collections::HashMap<NetId, usize> = nets.iter().enumerate().map(|(k, n)| (*n, k)).collect();
+    // Chaque joueur pilote ce qu'il possède, où qu'il l'ait obtenu.
+    let mut drive = |_: usize, c: &mut Client, t: f64| {
+        let owned: Vec<(u32, NetId)> = c.owned.iter().filter_map(|(r, n)| n.map(|n| (*r, n))).collect();
+        for (r, n) in owned {
+            if let Some(k) = k_of.get(&n) {
+                let (p, rot, v) = ring(*k).at(t);
+                c.set_owned_state(r, p, rot, v);
+            }
+        }
+    };
+    sim.run(1_000_000, &mut drive);
+    for n in &nets[5..10] {
+        sim.clients[1].1.take_ownership(*n);
+    }
+    sim.run(3_000_000, &mut drive);
+    for n in &nets[5..10] {
+        assert_eq!(sim.server.owner_of(*n), Some(sim.clients[1].1.id), "Bob pilote la voiture {n}");
+        assert!(!sim.clients[0].1.owned.values().any(|o| *o == Some(*n)), "Alice ne la pilote plus");
+        assert!(sim.clients[0].1.remotes.contains_key(n), "Alice en a une copie");
+    }
+    for n in &nets[5..10] {
+        sim.clients[0].1.take_ownership(*n);
+    }
+    sim.run(3_000_000, &mut drive);
+    let alice_id = sim.clients[0].1.id;
+    for n in &nets {
+        assert_eq!(sim.server.owner_of(*n), Some(alice_id), "tout revient à l'hôte");
+        assert!(sim.clients[0].1.owned.values().any(|o| *o == Some(*n)), "Alice pilote {n}");
+        assert!(sim.clients[1].1.remotes.contains_key(n), "Bob en a une copie");
+        assert!(!sim.clients[1].1.owned.values().any(|o| *o == Some(*n)), "Bob ne pilote plus {n}");
+    }
+    // Et Bob la voit au bon endroit.
+    let bob = &sim.clients[1].1;
+    let t = bob.render_time(sim.now);
+    for (k, n) in nets.iter().enumerate() {
+        let s = bob.remotes[n].buffer.sample(t).expect("états reçus après le retour");
+        let e = dist(s.pos, ring(k).at(t as f64 / 1e6).0);
+        assert!(e < 3.0, "voiture {n} : écart {e:.2} m après le retour");
+    }
+}
+
+/// Vu en jeu (20/12) : l'hôte n'a plus rien envoyé pendant plus de 10 s (délai de l'époque), le
+/// serveur l'a expulsé et donné l'hôte à l'invité, mais le jeu de l'hôte
+/// continuait seul sans le savoir : plus rien n'était synchronisé. Désormais
+/// son client s'aperçoit du silence, se reconnecte, et tout repart.
+#[test]
+fn expelled_host_reconnects_and_everything_resyncs() {
+    let mut sim = Sim::new(Link { latency_us: 30_000, jitter_us: 10_000, loss: 0.02 }, 11);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let me = Circle { center: [0.0, 0.0, 30.0], radius: 30.0, speed: 15.0 };
+    let you = Circle { center: [5.0, 5.0, 30.0], radius: 25.0, speed: 12.0 };
+    // Chaque joueur (re)partage son personnage quand il n'en a pas : c'est ce que
+    // fait le plugin après l'événement Disconnected.
+    let mut drive = |i: usize, c: &mut Client, t: f64| {
+        if !c.is_connected() {
+            return;
+        }
+        if c.owned.is_empty() {
+            c.spawn(EntityKind::Player, 1);
+        }
+        let (p, r, v) = if i == 0 { me.at(t) } else { you.at(t) };
+        let refs: Vec<u32> = c.owned.keys().copied().collect();
+        for local in refs {
+            c.set_owned_state(local, p, r, v);
+        }
+    };
+    sim.run(2_000_000, &mut drive);
+    assert!(sim.clients[0].1.is_host());
+    // Le jeu d'Alice n'envoie plus rien pendant 22 s : le serveur l'expulse (20 s).
+    sim.mute = Some(0);
+    sim.run(22_000_000, &mut drive);
+    sim.mute = None;
+    sim.run(8_000_000, &mut drive);
+    assert!(sim.reconnects >= 1, "Alice s'est reconnectée");
+    assert!(sim.clients[0].1.events.iter().any(|e| matches!(e, Event::Disconnected)), "le jeu est prévenu");
+    let (alice, bob) = (&sim.clients[0].1, &sim.clients[1].1);
+    assert!(alice.is_connected() && bob.is_connected());
+    assert_eq!(sim.server.player_count(), 2, "pas de session fantôme");
+    // Chacun voit exactement l'autre, au bon endroit.
+    let a_net = alice.owned.values().flatten().copied().next().expect("Alice repartagée");
+    let b_net = bob.owned.values().flatten().copied().next().unwrap();
+    assert_eq!(bob.remotes.keys().copied().collect::<Vec<_>>(), vec![a_net], "Bob ne voit que le nouvel Alice");
+    assert_eq!(alice.remotes.keys().copied().collect::<Vec<_>>(), vec![b_net]);
+    let t = bob.render_time(sim.now);
+    let e = dist(bob.remotes[&a_net].buffer.sample(t).unwrap().pos, me.at(t as f64 / 1e6).0);
+    assert!(e < 1.5, "Bob voit Alice à {e:.2} m");
+    assert_eq!(alice.host, bob.host, "les deux sont d'accord sur l'hôte");
 }

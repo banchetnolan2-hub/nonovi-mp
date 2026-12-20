@@ -163,6 +163,7 @@ impl NvClient {
         for e in self.udp.client.events.drain(..) {
             let ev = match e {
                 Event::Connected(id) => NvEvent::new(1, 0, 0, id.into(), ""),
+                Event::Disconnected => NvEvent::new(14, 0, 0, -1, "plus de réponse du serveur : reconnexion"),
                 Event::Refused(r) => {
                     let text = format!("{r:?}");
                     self.refused = Some(text.clone());

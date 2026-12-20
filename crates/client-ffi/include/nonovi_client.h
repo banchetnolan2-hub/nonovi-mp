@@ -48,9 +48,11 @@ enum {
     NV_EV_HOST_CHANGED = 11,     /* client_id = nouvel hôte, -1 si personne */
     NV_EV_DAMAGED = 12,          /* local_ref = mon personnage frappé, client_id = auteur,
                                     values[0] = points de vie à retirer */
-    NV_EV_WORLD = 13             /* heure et météo de l'hôte : values[0] = heure, values[1] =
+    NV_EV_WORLD = 13,            /* heure et météo de l'hôte : values[0] = heure, values[1] =
                                     minute, net_id = météo précédente, local_ref = suivante,
                                     values[2] = transition (0 à 1) */
+    NV_EV_DISCONNECTED = 14      /* session perdue, reconnexion en cours : oublier tout ce qui
+                                    était partagé ou copié, puis tout repartager */
 };
 
 typedef struct nv_event {
