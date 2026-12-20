@@ -1,0 +1,18 @@
+[package]
+name = "nonovi-bot"
+description = "Client NonoVI de référence (sans jeu) et bots de test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nonovi-protocol.workspace = true
+nonovi-sync.workspace = true
+clap.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+nonovi-server.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "nonovi-server"
+description = "Serveur de session NonoVI : sessions, entités, propriété, relais des états, diagnostic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nonovi-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+tiny_http.workspace = true
