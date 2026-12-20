@@ -152,8 +152,20 @@ public:
     // Un ped copie ne réagit à rien (pas de fuite, pas de combat). Il n'est plus
     // invincible : les coups qu'il reçoit sont transmis à son propriétaire
     // (play.cpp), qui seul décide de sa mort.
+    // Un personnage créé par le plugin arrive CACHÉ dans le jeu (IS_ENTITY_VISIBLE
+    // faux, transparence 0) : doc VISE entity-lifecycle §2.6, étape 5. Il faut
+    // les deux appels. Vu en partie à deux : les points bougeaient sur la carte
+    // mais les joueurs ne se voyaient pas.
+    void show(NativeHandle h) const
+    {
+        const auto e = entity(h);
+        (void)e.set_visible(true);
+        (void)e.set_alpha(255, false);
+    }
+
     void make_puppet_ped(NativeHandle h) const
     {
+        show(h);
         (void)inv_.invoke_void(vise::natives::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, true);
         const vise::game::Ped ped(inv_, h);
         (void)ped.set_can_ragdoll(false);
