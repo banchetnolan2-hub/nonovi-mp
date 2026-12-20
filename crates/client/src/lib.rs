@@ -11,7 +11,10 @@
 
 pub mod udp;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+/// Identifiants retirés dont on se souvient (≈ 2 h de trafic renouvelé en ville).
+const MAX_TOMBSTONES: usize = 16_384;
 
 use nonovi_protocol::*;
 use nonovi_sync::*;
@@ -115,6 +118,14 @@ pub struct Client {
     /// Entités retirées avant que le serveur ait donné leur identifiant :
     /// on les retire dès que l'identifiant arrive.
     despawn_pending: HashSet<u32>,
+    /// Entités déjà retirées. Les messages fiables peuvent arriver dans le
+    /// désordre : un `Spawned` retransmis qui arrive après son `Despawned`
+    /// recréait une copie fantôme pour toujours. Le serveur ne réutilise
+    /// jamais un identifiant, on peut donc les ignorer sans risque.
+    tombstones: HashSet<NetId>,
+    tombstone_order: VecDeque<NetId>,
+    /// Changement de propriétaire reçu avant la création de l'entité.
+    early_owner: HashMap<NetId, Option<ClientId>>,
     /// État discret de chaque entité possédée (conducteur, santé…).
     owned_info: HashMap<u32, VehicleInfo>,
     /// État discret modifié avant que le serveur ait donné l'identifiant.
@@ -152,6 +163,9 @@ impl Client {
             packets_too_big: 0,
             unreliable_out: Vec::new(),
             despawn_pending: HashSet::new(),
+            tombstones: HashSet::new(),
+            tombstone_order: VecDeque::new(),
+            early_owner: HashMap::new(),
             owned_info: HashMap::new(),
             info_pending: HashSet::new(),
             early_info: HashMap::new(),
@@ -317,7 +331,8 @@ impl Client {
                             }
                         }
                     }
-                } else if owner != self.id {
+                } else if owner != self.id && !self.tombstones.contains(&net_id) {
+                    let owner = self.early_owner.remove(&net_id).unwrap_or(owner);
                     self.remotes.entry(net_id).or_insert(Remote {
                         kind,
                         model,
@@ -332,6 +347,15 @@ impl Client {
             Message::Despawned { net_id } => {
                 self.remotes.remove(&net_id);
                 self.early_info.remove(&net_id);
+                self.early_owner.remove(&net_id);
+                if self.tombstones.insert(net_id) {
+                    self.tombstone_order.push_back(net_id);
+                    if self.tombstone_order.len() > MAX_TOMBSTONES {
+                        if let Some(old) = self.tombstone_order.pop_front() {
+                            self.tombstones.remove(&old);
+                        }
+                    }
+                }
                 self.owned.retain(|_, n| *n != Some(net_id));
                 self.events.push(Event::Despawned(net_id));
             }
@@ -365,6 +389,9 @@ impl Client {
                         net_id,
                         Remote { kind, model: 0, owner, buffer: SnapshotBuffer::default(), puppet: None, info },
                     );
+                } else if !self.tombstones.contains(&net_id) && owner != self.id {
+                    // Arrivé avant la création de l'entité : appliqué à sa création.
+                    self.early_owner.insert(net_id, owner);
                 }
                 self.events.push(Event::OwnerChanged { net_id, owner });
             }
@@ -373,7 +400,7 @@ impl Client {
                     if info.version > r.info.version {
                         r.info = info;
                     }
-                } else if !self.owned.values().any(|n| *n == Some(net_id)) {
+                } else if !self.tombstones.contains(&net_id) && !self.owned.values().any(|n| *n == Some(net_id)) {
                     let e = self.early_info.entry(net_id).or_default();
                     if info.version > e.version {
                         *e = info;
