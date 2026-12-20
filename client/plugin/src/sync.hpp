@@ -57,6 +57,7 @@ private:
         bool fresh = true;  // vient d'entrer dans sa phase
         NativeHandle handle{};
         int32_t marker = 0; // point sur la carte (0 : aucun)
+        Vec3 marker_pos{};  // position actuelle du point
         Vec3 spawn_pos{};
         bool frozen = false;
         bool seated = false; // ped copie assis dans une copie de véhicule

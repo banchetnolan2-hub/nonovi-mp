@@ -34,7 +34,7 @@ l'étape 1 a montré qu'un plugin peut parler UDP vers une autre machine).
      nouvelles ;
    - un personnage copie est placé à chaque tick ; s'il conduit un véhicule
      distant, il est assis au volant de la copie de ce véhicule ;
-   - chaque copie a un point rouge sur la carte et la mini-carte ;
+   - chaque copie a un point rose sur la carte et la mini-carte ;
    - les personnages copies ne réagissent à rien, sont invincibles et ne
      tombent pas (seul leur propriétaire décide de leur état).
 4. **Prendre le volant d'une copie** : le plugin demande la propriété au

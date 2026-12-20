@@ -156,18 +156,21 @@ public:
         h = {};
     }
 
-    // Point rouge sur la carte et la mini-carte, attaché à l'entité
-    // (MAP::BLIP_ADD_FOR_ENTITY). Seul le style « waypoint » est dessiné par ce
-    // jeu (bibliothèque game_ui de VISE) ; la couleur est imposée ensuite par
-    // MAP::_BLIP_OVERRIDE_COLOUR. Renvoie 0 si le jeu n'a pas créé de point.
-    [[nodiscard]] int32_t add_marker(NativeHandle h) const
+    // Point sur la carte et la mini-carte. D'après les essais en jeu documentés
+    // par VISE (docs/re-deep/blips-and-cash-1.0.2.1.md) : un point à des
+    // coordonnées (MAP::BLIP_ADD_FOR_COORDS) avec le style « objective » est
+    // dessiné, et MAP::SET_BLIP_COORDS le fait suivre une cible mobile.
+    // BLIP_ADD_FOR_ENTITY n'a jamais été vérifié et ne crée rien chez nous.
+    // Renvoie 0 si le jeu n'a pas créé de point.
+    [[nodiscard]] int32_t add_marker(Vec3 pos) const
     {
-        constexpr uint32_t kStyleWaypoint = 0x85C4987Bu; // joaat32("BLIP_STYLE_WAYPOINT")
-        constexpr uint32_t kColorRed = 0x333FC632u;      // joaat32("COLOR_RED")
-        const int32_t blip = vise::game::Map(inv_).add_blip_for_entity(kStyleWaypoint, h);
+        constexpr uint32_t kStyleObjective = 0x1857A152u; // joaat32("blip_style_objective")
+        return vise::game::Map(inv_).add_blip_for_coords(kStyleObjective, pos);
+    }
+    void move_marker(int32_t blip, Vec3 pos) const
+    {
         if (blip != 0)
-            (void)inv_.call<bool>(vise::natives::MAP::_BLIP_OVERRIDE_COLOUR, blip, true, kColorRed);
-        return blip;
+            (void)inv_.call<bool>(vise::natives::MAP::SET_BLIP_COORDS, blip, pos);
     }
     void remove_marker(int32_t& blip) const
     {
