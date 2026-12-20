@@ -30,6 +30,7 @@ constexpr double kUnusedShareTime = 120.0;
 constexpr float kUnusedShareDistance = 150.0f;
 
 constexpr double kOwnershipRetry = 1.0;
+constexpr double kModelStableTime = 2.0; // modèle de mon personnage inchangé depuis (s)
 constexpr size_t kRecentLines = 6;
 
 Vec3 v(const nv_vec3& p) { return {p.x, p.y, p.z}; }
@@ -147,13 +148,24 @@ void Sync::update_mine(double dt_s)
     if (!my_ped_.valid() || my_id_ < 0)
         return;
 
-    // Mon personnage. Un changement de modèle (changement de personnage) le recrée chez les autres.
+    // Mon personnage. Au chargement d'une partie, le jeu change de modèle juste
+    // après l'apparition : on attend un modèle stable avant de le partager.
+    // Un vrai changement de personnage le recrée chez les autres, mais
+    // seulement une fois que le serveur a confirmé le premier ; sinon la
+    // nouvelle demande arriverait avant le retrait et serait refusée (« un seul
+    // personnage par joueur »).
     const uint64_t model = game_.model_of(my_ped_);
-    if (my_ped_ref_ != 0 && model != my_ped_model_) {
+    if (model != seen_model_) {
+        seen_model_ = model;
+        seen_model_since_s_ = now_s_;
+    }
+    const bool stable = model != 0 && now_s_ - seen_model_since_s_ >= kModelStableTime;
+    if (my_ped_ref_ != 0 && stable && model != my_ped_model_ && nv_net_id(client_, my_ped_ref_) != 0) {
         nv_despawn(client_, my_ped_ref_);
         my_ped_ref_ = 0;
+        log("changement de personnage : l'ancien est retiré");
     }
-    if (my_ped_ref_ == 0 && model != 0) {
+    if (my_ped_ref_ == 0 && stable) {
         my_ped_ref_ = nv_spawn(client_, NV_KIND_PLAYER, model);
         my_ped_model_ = model;
         log("mon personnage est partagé (modèle " + hex(model) + ")");
