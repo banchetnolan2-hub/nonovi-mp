@@ -434,7 +434,8 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
             game_.release_model(c.model);
             c.marker = game_.add_marker(found);
             set_phase(c, Phase::Live);
-            log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : ""));
+            log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : "") +
+                (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
         } else if (in_phase > kFindTimeout) {
             log("copie " + who + " : créée mais introuvable près du point demandé");
             set_phase(c, Phase::Failed);
