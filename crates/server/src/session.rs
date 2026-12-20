@@ -88,6 +88,8 @@ pub struct Server {
     /// Le joueur dont le monde fait référence : le premier arrivé, puis le plus
     /// ancien des joueurs restants s'il part.
     pub(crate) host: Option<ClientId>,
+    /// Dernière heure et météo envoyées par l'hôte, pour les nouveaux venus.
+    world: Option<WorldInfo>,
     tick_count: u64,
     pub(crate) events: VecDeque<(u64, String)>,
     pub(crate) counters: diagnostics::ServerCounters,
@@ -102,6 +104,7 @@ impl Server {
             next_client_id: 1,
             next_net_id: 1,
             host: None,
+            world: None,
             tick_count: 0,
             events: VecDeque::new(),
             counters: Default::default(),
@@ -242,7 +245,7 @@ impl Server {
         }
         for (&net_id, e) in &self.entities {
             c.tx.push(Message::Spawned { net_id, kind: e.kind, model: e.model, owner: e.owner, local_ref: None });
-            if e.kind.is_vehicle() && e.info.version > 0 {
+            if e.info.version > 0 {
                 c.tx.push(Message::VehicleChanged { net_id, info: e.info.clone() });
             }
         }
@@ -252,6 +255,9 @@ impl Server {
             self.broadcast_reliable(Message::HostChanged { host: self.host }, None);
         }
         c.tx.push(Message::HostChanged { host: self.host });
+        if let Some(w) = self.world {
+            c.tx.push(Message::World(w));
+        }
         self.clients.insert(addr, c);
         let role = if self.host == Some(id) { ", hôte" } else { "" };
         self.log(now_us, format!("{name} (#{id}) connecté depuis {addr}{role}"));
@@ -306,7 +312,14 @@ impl Server {
                 }
                 let net_id = self.next_net_id;
                 self.next_net_id += 1;
-                let info = VehicleInfo { version: 0, body_health: 1000.0, engine_health: 1000.0, seats: vec![] };
+                let info = VehicleInfo {
+                    version: 0,
+                    body_health: 1000.0,
+                    engine_health: 1000.0,
+                    seats: vec![],
+                    health: 1.0,
+                    ..VehicleInfo::default()
+                };
                 self.entities.insert(
                     net_id,
                     Entity {
@@ -411,6 +424,29 @@ impl Server {
                 self.entities.remove(&net_id);
                 self.broadcast_reliable(Message::Despawned { net_id }, None);
                 self.log(now_us, format!("#{me} supprime l'entité {net_id}"));
+            }
+            Message::Damage { net_id, amount, .. } => {
+                // Un coup porté à la copie d'un personnage : transmis à son propriétaire.
+                let Some(e) = self.entities.get(&net_id) else { return };
+                if e.kind != EntityKind::Player || !(amount.is_finite() && amount > 0.0) {
+                    return self.reject(from, format!("coup invalide sur l'entité {net_id}"), now_us);
+                }
+                let Some(owner) = e.owner.filter(|o| *o != me) else { return };
+                let amount = amount.min(10_000.0);
+                if let Some(c) = self.clients.values_mut().find(|c| c.id == owner) {
+                    c.tx.push(Message::Damage { net_id, amount, from: Some(me) });
+                }
+            }
+            Message::World(w) => {
+                if self.host != Some(me) {
+                    return self.reject(
+                        from,
+                        "heure et météo envoyées par un joueur qui n'est pas l'hôte".into(),
+                        now_us,
+                    );
+                }
+                self.world = Some(w);
+                self.broadcast_reliable(Message::World(w), Some(me));
             }
             Message::Bye => self.drop_client(from, "départ", now_us),
             // Messages serveur -> client reçus d'un client : ignorés.

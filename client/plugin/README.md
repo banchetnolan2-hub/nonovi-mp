@@ -161,3 +161,26 @@ cmake --build build-mingw
 
 Les en-têtes du SDK VISE sont figés sur la version 0.9.0 installée chez les
 joueurs : un SDK plus récent annoncerait une ABI que VISE 0.9.0 refuserait.
+
+## Partie à deux (protocole 3)
+
+Ce qui est partagé en plus de la position (fichier `src/play.cpp`) :
+
+- **Chocs avec le trafic** : une voiture du trafic passe au joueur qui en est à
+  moins de 20 m et plus près que son propriétaire d'au moins 5 m ; l'hôte la
+  reprend quand ce joueur s'en éloigne de plus de 60 m.
+- **Conducteurs** : l'hôte annonce le modèle du conducteur IA de chaque voiture
+  du trafic ; chez l'invité, un conducteur de ce modèle (sans IA) est assis
+  dans la copie.
+- **Heure et météo** : envoyées par l'hôte toutes les 5 s, appliquées par
+  l'invité (météo figée tant qu'il est invité).
+- **Santé** : chacun annonce la santé de son personnage. La copie d'un joueur a
+  une grosse réserve de santé ; chaque coup qu'elle reçoit est envoyé à ce
+  joueur, qui le subit chez lui. Quand il meurt chez lui, sa copie meurt chez
+  les autres, puis réapparaît quand il revient en jeu.
+- **Marche** : la copie d'un joueur à pied marche ou court vers sa position
+  (`TASK_GO_STRAIGHT_TO_COORD`, animations du jeu). Si la consigne ne la fait
+  pas avancer, le plugin revient au placement direct et le note dans le journal.
+
+Paquets prêts à l'emploi (hôte et ami) : voir `LISEZMOI.txt` dans chaque dossier
+du paquet.

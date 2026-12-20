@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nonovi_client::udp::UdpClient;
 use nonovi_client::Event;
-use nonovi_protocol::{EntityKind, VehicleInfo};
+use nonovi_protocol::{EntityKind, WorldInfo};
 use nonovi_sync::{Command, Mode};
 
 static INTERNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -58,11 +58,13 @@ pub struct NvEvent {
     pub local_ref: u32,
     pub client_id: i32,
     pub text: [u8; 128],
+    /// Valeurs numériques propres à certains événements (voir l'en-tête C).
+    pub values: [f32; 4],
 }
 
 impl NvEvent {
     fn new(kind: i32, net_id: u32, local_ref: u32, client_id: i32, text: &str) -> Self {
-        let mut e = Self { kind, net_id, local_ref, client_id, text: [0; 128] };
+        let mut e = Self { kind, net_id, local_ref, client_id, text: [0; 128], values: [0.0; 4] };
         copy_str(&mut e.text, text);
         e
     }
@@ -76,6 +78,11 @@ pub struct NvRemoteInfo {
     pub model: u64,
     pub owner: i32,
     pub driver: i32,
+    /// Trafic : modèle du conducteur IA chez le propriétaire (0 : aucun).
+    pub driver_model: u64,
+    /// Personnage : santé de 0 à 1, et 1 s'il est mort chez son propriétaire.
+    pub health: f32,
+    pub dead: i32,
 }
 
 #[repr(C)]
@@ -170,6 +177,16 @@ impl NvClient {
                 Event::OwnershipLost { net_id, local_ref } => NvEvent::new(9, net_id, local_ref, -1, ""),
                 Event::Rejected(what) => NvEvent::new(10, 0, 0, -1, &what),
                 Event::HostChanged(host) => NvEvent::new(11, 0, 0, opt_id(host), ""),
+                Event::Damaged { local_ref, amount, from } => {
+                    let mut ev = NvEvent::new(12, 0, local_ref, opt_id(from), "");
+                    ev.values[0] = amount;
+                    ev
+                }
+                Event::World(w) => {
+                    let mut ev = NvEvent::new(13, w.weather_prev, w.weather_next, -1, "");
+                    ev.values = [f32::from(w.hour), f32::from(w.minute), w.weather_blend, 0.0];
+                    ev
+                }
             };
             self.events.push_back(ev);
         }
@@ -271,9 +288,65 @@ pub unsafe extern "C" fn nv_despawn(c: *mut NvClient, local_ref: u32) {
 pub unsafe extern "C" fn nv_set_driver(c: *mut NvClient, local_ref: u32, driver: i32) {
     guard((), || {
         let Some(c) = (unsafe { client(c) }) else { return };
-        let Some(net_id) = c.udp.client.net_id(local_ref) else { return };
         let driver = u16::try_from(driver).ok();
-        c.udp.client.update_vehicle(net_id, VehicleInfo { seats: vec![driver], ..VehicleInfo::default() });
+        c.udp.client.set_info(local_ref, |i| i.seats = vec![driver]);
+    })
+}
+
+/// Trafic : modèle du conducteur IA d'un véhicule possédé (0 : aucun).
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_driver_model(c: *mut NvClient, local_ref: u32, model: u64) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.set_info(local_ref, |i| i.driver_model = model);
+        }
+    })
+}
+
+/// Personnage possédé : santé (0 à 1) et mort.
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_health(c: *mut NvClient, local_ref: u32, health: f32, dead: i32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            let health = if health.is_finite() { health.clamp(0.0, 1.0) } else { 0.0 };
+            c.udp.client.set_info(local_ref, |i| {
+                i.health = health;
+                i.dead = dead != 0;
+            });
+        }
+    })
+}
+
+/// Coup porté à la copie du personnage distant `net_id` (points de vie perdus).
+#[no_mangle]
+pub unsafe extern "C" fn nv_damage(c: *mut NvClient, net_id: u32, amount: f32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.send_damage(net_id, amount);
+        }
+    })
+}
+
+/// Hôte : heure et météo de son monde.
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_world(
+    c: *mut NvClient,
+    hour: i32,
+    minute: i32,
+    weather_prev: u32,
+    weather_next: u32,
+    weather_blend: f32,
+) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.send_world(WorldInfo {
+                hour: hour.clamp(0, 23) as u8,
+                minute: minute.clamp(0, 59) as u8,
+                weather_prev,
+                weather_next,
+                weather_blend: if weather_blend.is_finite() { weather_blend.clamp(0.0, 1.0) } else { 0.0 },
+            });
+        }
     })
 }
 
@@ -302,6 +375,9 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             model: r.model,
             owner: opt_id(r.owner),
             driver: opt_id(r.info.seats.first().copied().flatten()),
+            driver_model: r.info.driver_model,
+            health: if r.info.version == 0 { 1.0 } else { r.info.health },
+            dead: i32::from(r.info.dead),
         };
         1
     })

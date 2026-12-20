@@ -49,7 +49,7 @@ fn connect(addr: &str, name: &str) -> *mut NvClient {
 
 fn events(c: *mut NvClient) -> Vec<NvEvent> {
     let mut out = Vec::new();
-    let mut e = NvEvent { kind: 0, net_id: 0, local_ref: 0, client_id: 0, text: [0; 128] };
+    let mut e = NvEvent { kind: 0, net_id: 0, local_ref: 0, client_id: 0, text: [0; 128], values: [0.0; 4] };
     while unsafe { nv_poll_event(c, &mut e) } == 1 {
         out.push(e);
     }

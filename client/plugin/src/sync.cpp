@@ -80,6 +80,7 @@ void Sync::tick(double dt_s)
     else if (role_ == Role::Guest)
         update_traffic_guest();
     update_copies(dt_s);
+    update_play();
 }
 
 // ---- événements du serveur ---------------------------------------------------
@@ -121,9 +122,12 @@ void Sync::handle_events()
                 game_.remove_marker(c.marker);
                 if (c.frozen)
                     game_.freeze(c.handle, false);
-                owned_[e.local_ref] = Owned{c.kind, c.handle, -2, 0};
+                Owned o{c.kind, c.handle, -2, 0};
+                o.puppet_driver = c.driver; // le conducteur reste assis, sans IA
+                owned_[e.local_ref] = o;
                 copies_.erase(it);
-                log("je deviens propriétaire du véhicule " + std::to_string(e.net_id));
+                if (o.kind != NV_KIND_AMBIENT)
+                    log("je deviens propriétaire du véhicule " + std::to_string(e.net_id));
             } else {
                 // Aucune copie locale à reprendre : on rend l'entité plutôt que de la laisser figée.
                 nv_despawn(client_, e.local_ref);
@@ -140,9 +144,12 @@ void Sync::handle_events()
                 c.marker = game_.add_marker(c.marker_pos);
                 c.phase = Phase::Live;
                 c.since_s = now_s_;
+                c.driver = it->second.puppet_driver;
+                c.dphase = c.driver.valid() ? Copy::Driver::Live : Copy::Driver::None;
                 copies_[e.net_id] = c;
                 owned_.erase(it);
-                log("le véhicule " + std::to_string(e.net_id) + " est maintenant piloté par un autre joueur");
+                if (c.kind != NV_KIND_AMBIENT) // le trafic change souvent de main : pas de message
+                    log("le véhicule " + std::to_string(e.net_id) + " est maintenant piloté par un autre joueur");
             }
             break;
         case NV_EV_HOST_CHANGED:
@@ -151,6 +158,12 @@ void Sync::handle_events()
             break;
         case NV_EV_REJECTED:
             log("refusé par le serveur : " + text);
+            break;
+        case NV_EV_DAMAGED:
+            on_damaged(e.values[0], e.client_id);
+            break;
+        case NV_EV_WORLD:
+            on_world(e);
             break;
         default:
             break;
@@ -221,6 +234,7 @@ void Sync::update_mine(double dt_s)
         const uint32_t ref = it->first;
         Owned& o = it->second;
         if (!game_.exists(o.handle)) {
+            game_.remove(o.puppet_driver);
             nv_despawn(client_, ref);
             if (o.kind != NV_KIND_AMBIENT) // le trafic disparaît souvent : pas de message
                 log("mon véhicule " + std::to_string(ref) + " n'existe plus dans le jeu : retiré");
@@ -232,6 +246,7 @@ void Sync::update_mine(double dt_s)
         o.unused_s = driving_this ? 0 : o.unused_s + dt_s;
         // Le trafic de l'hôte a sa propre règle de portée (host_world.cpp).
         if (o.kind != NV_KIND_AMBIENT && o.unused_s > kUnusedShareTime && dist(k.pos, me.pos) > kUnusedShareDistance) {
+            game_.remove(o.puppet_driver);
             nv_despawn(client_, ref);
             log("mon véhicule " + std::to_string(ref) + " est loin et inutilisé : plus partagé");
             it = owned_.erase(it);
@@ -258,14 +273,17 @@ void Sync::set_phase(Copy& c, Phase p) const
 
 void Sync::drop(Copy& c) const
 {
+    drop_driver(c);
     game_.remove_marker(c.marker);
     game_.remove(c.handle);
 }
 
 bool Sync::spawn_in_progress() const
 {
-    return std::any_of(copies_.begin(), copies_.end(),
-                       [](auto& c) { return c.second.phase == Phase::Create || c.second.phase == Phase::Find; });
+    return std::any_of(copies_.begin(), copies_.end(), [](auto& c) {
+        return c.second.phase == Phase::Create || c.second.phase == Phase::Find ||
+               c.second.dphase == Copy::Driver::Create || c.second.dphase == Copy::Driver::Find;
+    });
 }
 
 bool Sync::handle_in_use(NativeHandle h) const
@@ -273,10 +291,10 @@ bool Sync::handle_in_use(NativeHandle h) const
     if (h == my_ped_)
         return true;
     for (const auto& [_, o] : owned_)
-        if (o.handle == h)
+        if (o.handle == h || o.puppet_driver == h)
             return true;
     for (const auto& [_, c] : copies_)
-        if (c.handle == h)
+        if (c.handle == h || c.driver == h)
             return true;
     return false;
 }
@@ -323,9 +341,12 @@ void Sync::update_copies(double)
         }
         if (c.model == 0)
             c.model = r.model;
+        c.owner = r.owner;
+        c.driver_model = r.driver_model;
 
         if (c.phase == Phase::Live && !game_.exists(c.handle)) {
             log("la copie " + std::to_string(r.net_id) + " a été retirée par le jeu : recréation");
+            drop_driver(c);
             if (!wide_clear_off_ && wide_clears_ > 0 && now_s_ - wide_clear_s_ < 1.5) {
                 wide_clear_off_ = true; // le nettoyage de zone touche aussi mes copies
                 log("le nettoyage de grande zone retire aussi mes copies : il est coupé");
@@ -372,8 +393,9 @@ void Sync::update_copies(double)
             if (c.seated) {
                 game_.pull_out(c.handle);
                 c.seated = false;
+                c.walk_blend = 0.0f;
             }
-            game_.place_ped(c.handle, v(cmd.pos), cmd.rot_deg.z);
+            update_player_copy(r.net_id, c, r, cmd);
             continue;
         }
 

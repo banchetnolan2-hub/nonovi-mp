@@ -66,6 +66,15 @@ pub enum Event {
         local_ref: u32,
     },
     Rejected(String),
+    /// Un autre joueur a frappé la copie de notre personnage `local_ref` :
+    /// `amount` points de vie à retirer chez nous.
+    Damaged {
+        local_ref: u32,
+        amount: f32,
+        from: Option<ClientId>,
+    },
+    /// Heure et météo de l'hôte, à appliquer chez nous.
+    World(WorldInfo),
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -104,6 +113,13 @@ pub struct Client {
     /// Entités retirées avant que le serveur ait donné leur identifiant :
     /// on les retire dès que l'identifiant arrive.
     despawn_pending: HashSet<u32>,
+    /// État discret de chaque entité possédée (conducteur, santé…).
+    owned_info: HashMap<u32, VehicleInfo>,
+    /// État discret modifié avant que le serveur ait donné l'identifiant.
+    info_pending: HashSet<u32>,
+    /// État discret reçu avant la création de l'entité (les messages fiables
+    /// peuvent arriver dans le désordre) : appliqué à sa création.
+    early_info: HashMap<NetId, VehicleInfo>,
 }
 
 impl Client {
@@ -133,6 +149,9 @@ impl Client {
             late_states: 0,
             unreliable_out: Vec::new(),
             despawn_pending: HashSet::new(),
+            owned_info: HashMap::new(),
+            info_pending: HashSet::new(),
+            early_info: HashMap::new(),
         };
         c.tx.push(Message::Hello { protocol: PROTOCOL_VERSION, name: c.name.clone(), password: c.password.clone() });
         c
@@ -174,6 +193,39 @@ impl Client {
         self.tx.push(Message::UpdateVehicle { net_id, info });
     }
 
+    /// Modifie l'état discret d'une entité possédée et l'envoie s'il a changé
+    /// (dès que le serveur a donné l'identifiant).
+    pub fn set_info(&mut self, local_ref: u32, f: impl FnOnce(&mut VehicleInfo)) {
+        if !self.owned.contains_key(&local_ref) {
+            return;
+        }
+        let info = self.owned_info.entry(local_ref).or_default();
+        let before = info.clone();
+        f(info);
+        if *info == before {
+            return;
+        }
+        let info = info.clone();
+        match self.net_id(local_ref) {
+            Some(net_id) => self.tx.push(Message::UpdateVehicle { net_id, info }),
+            None => {
+                self.info_pending.insert(local_ref);
+            }
+        }
+    }
+
+    /// Signale un coup porté à la copie du personnage distant `net_id`.
+    pub fn send_damage(&mut self, net_id: NetId, amount: f32) {
+        if amount.is_finite() && amount > 0.0 {
+            self.tx.push(Message::Damage { net_id, amount, from: None });
+        }
+    }
+
+    /// Hôte : son heure et sa météo, relayées aux autres joueurs.
+    pub fn send_world(&mut self, w: WorldInfo) {
+        self.tx.push(Message::World(w));
+    }
+
     pub fn despawn(&mut self, local_ref: u32) {
         match self.owned.remove(&local_ref) {
             Some(Some(net_id)) => self.tx.push(Message::Despawn { net_id }),
@@ -186,6 +238,8 @@ impl Client {
         }
         self.owned_states.remove(&local_ref);
         self.owned_kinds.remove(&local_ref);
+        self.owned_info.remove(&local_ref);
+        self.info_pending.remove(&local_ref);
     }
 
     /// Envoie un état pour n'importe quelle entité, possédée ou non (tests de rejet).
@@ -254,6 +308,11 @@ impl Client {
                         self.tx.push(Message::Despawn { net_id });
                     } else {
                         self.owned.insert(r, Some(net_id));
+                        if self.info_pending.remove(&r) {
+                            if let Some(info) = self.owned_info.get(&r) {
+                                self.tx.push(Message::UpdateVehicle { net_id, info: info.clone() });
+                            }
+                        }
                     }
                 } else if owner != self.id {
                     self.remotes.entry(net_id).or_insert(Remote {
@@ -262,13 +321,14 @@ impl Client {
                         owner,
                         buffer: SnapshotBuffer::default(),
                         puppet: None,
-                        info: VehicleInfo::default(),
+                        info: self.early_info.remove(&net_id).unwrap_or_default(),
                     });
                 }
                 self.events.push(Event::Spawned { net_id, local_ref });
             }
             Message::Despawned { net_id } => {
                 self.remotes.remove(&net_id);
+                self.early_info.remove(&net_id);
                 self.owned.retain(|_, n| *n != Some(net_id));
                 self.events.push(Event::Despawned(net_id));
             }
@@ -280,6 +340,7 @@ impl Client {
                         self.next_local_ref += 1;
                         self.owned.insert(local_ref, Some(net_id));
                         self.owned_kinds.insert(local_ref, r.kind);
+                        self.owned_info.insert(local_ref, r.info.clone());
                         if let Some(p) = r.puppet {
                             self.owned_states.insert(local_ref, (p.pos, [0.0; 3], p.vel));
                         }
@@ -293,18 +354,13 @@ impl Client {
                     // On l'a perdue au profit d'un autre joueur.
                     self.owned.remove(&local_ref);
                     self.owned_states.remove(&local_ref);
+                    let info = self.owned_info.remove(&local_ref).unwrap_or_default();
+                    self.info_pending.remove(&local_ref);
                     let kind = self.owned_kinds.remove(&local_ref).unwrap_or(EntityKind::Vehicle);
                     self.events.push(Event::OwnershipLost { net_id, local_ref });
                     self.remotes.insert(
                         net_id,
-                        Remote {
-                            kind,
-                            model: 0,
-                            owner,
-                            buffer: SnapshotBuffer::default(),
-                            puppet: None,
-                            info: VehicleInfo::default(),
-                        },
+                        Remote { kind, model: 0, owner, buffer: SnapshotBuffer::default(), puppet: None, info },
                     );
                 }
                 self.events.push(Event::OwnerChanged { net_id, owner });
@@ -313,6 +369,11 @@ impl Client {
                 if let Some(r) = self.remotes.get_mut(&net_id) {
                     if info.version > r.info.version {
                         r.info = info;
+                    }
+                } else if !self.owned.values().any(|n| *n == Some(net_id)) {
+                    let e = self.early_info.entry(net_id).or_default();
+                    if info.version > e.version {
+                        *e = info;
                     }
                 }
             }
@@ -330,6 +391,12 @@ impl Client {
                 }
             }
             Message::Rejected { what } => self.events.push(Event::Rejected(what)),
+            Message::Damage { net_id, amount, from } => {
+                if let Some(local_ref) = self.owned.iter().find(|(_, n)| **n == Some(net_id)).map(|(r, _)| *r) {
+                    self.events.push(Event::Damaged { local_ref, amount, from });
+                }
+            }
+            Message::World(w) => self.events.push(Event::World(w)),
             _ => {}
         }
     }

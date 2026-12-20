@@ -334,3 +334,59 @@ fn host_shares_traffic_and_hands_it_over_when_leaving() {
     assert_eq!(gained, 2, "le plugin de Bob est prévenu pour chacune");
     assert_eq!(sim.clients[1].1.remotes.len(), 2, "Carol les voit toujours");
 }
+
+#[test]
+fn health_damage_world_and_traffic_handover() {
+    let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.05 }, 9);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let alice_id = sim.clients[0].1.id;
+    let bob_id = sim.clients[1].1.id;
+
+    // Alice (hôte) : son personnage, une voiture du trafic avec conducteur, son heure et sa météo.
+    let ped = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let car = sim.clients[0].1.spawn(EntityKind::Ambient, 2);
+    sim.clients[0].1.set_info(car, |i| i.driver_model = 77);
+    sim.clients[0].1.set_info(ped, |i| i.health = 0.5);
+    let world = WorldInfo { hour: 21, minute: 30, weather_prev: 1, weather_next: 2, weather_blend: 0.25 };
+    sim.clients[0].1.send_world(world);
+    // Bob envoie aussi une météo : refusée, il n'est pas l'hôte.
+    sim.clients[1].1.send_world(WorldInfo::default());
+    sim.run(1_500_000, &mut |i, c, t| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(ped, pos, rot, vel);
+            c.set_owned_state(car, pos, rot, vel);
+        }
+    });
+    let bob = &sim.clients[1].1;
+    assert!(bob.events.iter().any(|e| matches!(e, Event::World(w) if *w == world)), "Bob reçoit l'heure de l'hôte");
+    assert!(!sim.clients[0].1.events.iter().any(|e| matches!(e, Event::World(_))), "la météo de Bob n'est pas relayée");
+    assert!(bob.events.iter().any(|e| matches!(e, Event::Rejected(w) if w.contains("météo"))));
+    let car_net = sim.clients[0].1.net_id(car).unwrap();
+    let ped_net = sim.clients[0].1.net_id(ped).unwrap();
+    assert_eq!(bob.remotes[&car_net].info.driver_model, 77, "Bob connaît le modèle du conducteur");
+    assert!((bob.remotes[&ped_net].info.health - 0.5).abs() < 1e-6, "Bob connaît la santé d'Alice");
+
+    // Bob frappe la copie du personnage d'Alice : Alice reçoit le coup.
+    sim.clients[1].1.send_damage(ped_net, 30.0);
+    // Bob s'approche de la voiture du trafic et en prend la propriété (personne au volant).
+    sim.clients[1].1.take_ownership(car_net);
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert!(sim.clients[0].1.events.iter().any(
+        |e| matches!(e, Event::Damaged { local_ref, amount, from } if *local_ref == ped && *amount == 30.0 && *from == bob_id)
+    ));
+    assert_eq!(sim.server.owner_of(car_net), Some(bob_id), "le trafic passe à l'invité qui s'en approche");
+    assert!(sim.clients[0]
+        .1
+        .events
+        .iter()
+        .any(|e| matches!(e, Event::OwnershipLost { net_id, .. } if *net_id == car_net)));
+    // L'hôte la reprend quand l'invité s'éloigne, conducteur compris.
+    sim.clients[0].1.take_ownership(car_net);
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.server.owner_of(car_net), Some(alice_id));
+    assert!(sim.clients[1].1.remotes.contains_key(&car_net), "chez Bob, elle redevient une copie");
+}

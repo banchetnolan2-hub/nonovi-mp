@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <algorithm>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -148,13 +149,13 @@ public:
         (void)inv_.invoke_void(vise::natives::ENTITY::SET_ENTITY_AS_MISSION_ENTITY, h, true, true);
     }
 
-    // Un ped copie ne réagit à rien (pas de fuite, pas de combat) et ne meurt
-    // pas chez nous : seul son propriétaire décide de son état.
+    // Un ped copie ne réagit à rien (pas de fuite, pas de combat). Il n'est plus
+    // invincible : les coups qu'il reçoit sont transmis à son propriétaire
+    // (play.cpp), qui seul décide de sa mort.
     void make_puppet_ped(NativeHandle h) const
     {
         (void)inv_.invoke_void(vise::natives::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, true);
         const vise::game::Ped ped(inv_, h);
-        (void)ped.set_invincible(true);
         (void)ped.set_can_ragdoll(false);
     }
 
@@ -222,6 +223,71 @@ public:
 
     void freeze(NativeHandle h, bool frozen) const { (void)entity(h).freeze_entity_position(frozen); }
 
+    // ---- marche des personnages copiés ------------------------------------------------
+    // TASK::TASK_GO_STRAIGHT_TO_COORD : le ped marche ou court vers le point avec
+    // les animations du jeu. En 1.0.2.1 les paramètres forment un bloc de 0x50
+    // octets passé en 10 cellules (doc VISE ped-flags-anims-tasks §5.3 et
+    // outfits-and-peds-tasks, essayé en jeu : ~1,4 m/s en marche, ~5 m/s en course) :
+    // +0x00 position, +0x10 f32 allure (1 marche, 2 course, 3 sprint),
+    // +0x14 i32 délai en ms (-1 ou > 0), +0x20 f32 cap (40000 : indifférent).
+    void go_to(NativeHandle ped, Vec3 target, float blend, int32_t timeout_ms) const
+    {
+        uint8_t block[0x50]{};
+        const float xyz[3] = {target.x, target.y, target.z};
+        const float heading = 40000.0f;
+        std::memcpy(block + 0x00, xyz, sizeof xyz);
+        std::memcpy(block + 0x10, &blend, sizeof blend);
+        std::memcpy(block + 0x14, &timeout_ms, sizeof timeout_ms);
+        std::memcpy(block + 0x20, &heading, sizeof heading);
+        uint64_t c[10];
+        std::memcpy(c, block, sizeof c);
+        (void)inv_.invoke_void(vise::natives::TASK::TASK_GO_STRAIGHT_TO_COORD, ped, c[0], c[1], c[2], c[3], c[4],
+                               c[5], c[6], c[7], c[8], c[9]);
+    }
+    void stop_tasks(NativeHandle ped) const { (void)vise::game::Task(inv_).clear_ped_tasks(ped); }
+
+    // ---- santé ----------------------------------------------------------------------------
+    [[nodiscard]] int32_t health(NativeHandle h) const { return entity(h).health(); }
+    [[nodiscard]] int32_t max_health(NativeHandle h) const { return entity(h).max_health(); }
+    [[nodiscard]] bool is_dead(NativeHandle h) const { return entity(h).is_entity_dead(); }
+    void set_health(NativeHandle h, int32_t value) const { (void)entity(h).set_health(std::max(value, 0)); }
+    // La copie d'un joueur encaisse les coups sans mourir chez nous : réserve de
+    // santé élevée, relevée à chaque coup (le coup est transmis à son propriétaire).
+    void set_health_pool(NativeHandle h, int32_t value) const
+    {
+        const auto e = entity(h);
+        (void)e.set_max_health(value);
+        (void)e.set_health(value);
+    }
+
+    // ---- heure et météo (monde de l'hôte) ------------------------------------------------
+    struct WorldNow {
+        int32_t hour = 0, minute = 0;
+        uint32_t prev = 0, next = 0;
+        float blend = 0.0f;
+        bool weather_ok = false;
+    };
+    [[nodiscard]] WorldNow world_now() const
+    {
+        const vise::game::World w(inv_);
+        WorldNow n;
+        n.hour = w.clock_hours();
+        n.minute = w.clock_minutes();
+        if (auto ws = w.weather_state()) {
+            n.prev = ws->prev_hash;
+            n.next = ws->next_hash;
+            n.blend = ws->blend;
+            n.weather_ok = true;
+        }
+        return n;
+    }
+    void set_time(int32_t hour, int32_t minute) const { (void)vise::game::World(inv_).set_clock_time(hour, minute, 0); }
+    void set_weather(uint32_t prev, uint32_t next, float blend) const
+    {
+        (void)vise::game::World(inv_).set_curr_weather_state(prev, next, blend, true);
+    }
+    void release_weather() const { (void)vise::game::World(inv_).set_weather_frozen(false); }
+
     // ---- trafic ambiant (monde de l'hôte) -----------------------------------------
     // Chez un invité : aucun véhicule du trafic ne doit apparaître. Les
     // multiplicateurs de densité sont « pour cette image » : à rappeler à
@@ -267,6 +333,20 @@ public:
     // plafonds « trafic » et « garées », doc VISE ped-spawning-population)
     // est mis à 0 tant qu'on est invité, puis remis à 1.
     void set_traffic_cap(float cap) const { (void)vise::game::Population(inv_).set_vehicle_density_cap(cap); }
+
+    // Voitures garées = « générateurs de véhicules » du décor, pas la population
+    // ambiante (test du 20/12 : ni la densité, ni le plafond, ni CLEAR_AREA ne les
+    // arrêtaient). VEHICLE::SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA
+    // (signature « v3,v3,b » du profil VISE 1.0.2.1) éteint ceux d'une boîte ;
+    // VEHICLE::SET_ALL_VEHICLE_GENERATORS_ACTIVE (sans argument) les rallume tous.
+    void set_parked_generators(Vec3 lo, Vec3 hi, bool active) const
+    {
+        (void)inv_.invoke_void(vise::natives::VEHICLE::SET_ALL_VEHICLE_GENERATORS_ACTIVE_IN_AREA, lo, hi, active);
+    }
+    void enable_all_parked_generators() const
+    {
+        (void)inv_.invoke_void(vise::natives::VEHICLE::SET_ALL_VEHICLE_GENERATORS_ACTIVE);
+    }
 
     // POPULATION::_CLEAR_ALL_AMBIENT_POPULATION_OF_TYPE (i32 type 0..3, doc VISE
     // ped-spawning-population) : retrait global de chaque type de population

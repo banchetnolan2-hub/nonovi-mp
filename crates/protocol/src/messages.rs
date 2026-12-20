@@ -62,7 +62,8 @@ pub struct EntityState {
     pub vel: [f32; 3],
 }
 
-/// État discret d'un véhicule : change rarement, envoyé en fiable.
+/// État discret d'une entité (véhicule ou personnage) : change rarement,
+/// envoyé en fiable par son propriétaire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct VehicleInfo {
     /// Version, incrémentée par le serveur à chaque changement.
@@ -71,6 +72,13 @@ pub struct VehicleInfo {
     pub engine_health: f32,
     /// Occupants par siège : index 0 = conducteur.
     pub seats: Vec<Option<ClientId>>,
+    /// Trafic : modèle du conducteur IA chez le propriétaire (0 : aucun). Les
+    /// autres joueurs mettent un conducteur de ce modèle dans leur copie.
+    pub driver_model: u64,
+    /// Personnage : santé, de 0 (mort) à 1 (pleine).
+    pub health: f32,
+    /// Personnage : mort chez son propriétaire.
+    pub dead: bool,
 }
 
 /// Mesures envoyées par un client pour le diagnostic.
@@ -181,9 +189,33 @@ pub enum Message {
     Rejected {
         what: String,
     },
-    /// Joueur dont le monde fait référence (trafic, plus tard heure et météo).
+    /// Joueur dont le monde fait référence (trafic, heure et météo).
     /// Envoyé à la connexion et à chaque changement (fiable).
     HostChanged {
         host: Option<ClientId>,
     },
+
+    // ---- ajouts du protocole 3 ---------------------------------------------
+    /// Dans les deux sens. Client -> serveur : un coup porté à la copie du
+    /// personnage `net_id` (points de vie perdus chez l'expéditeur). Serveur ->
+    /// propriétaire : à appliquer à son personnage (fiable).
+    Damage {
+        net_id: NetId,
+        amount: f32,
+        from: Option<ClientId>,
+    },
+    /// Dans les deux sens. Hôte -> serveur : son heure et sa météo ; serveur ->
+    /// les autres : à appliquer chez eux (fiable).
+    World(WorldInfo),
+}
+
+/// Heure et météo du monde de l'hôte.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct WorldInfo {
+    pub hour: u8,
+    pub minute: u8,
+    /// Météo du jeu (hachages JOAAT 32 bits), transition `prev` -> `next`.
+    pub weather_prev: u32,
+    pub weather_next: u32,
+    pub weather_blend: f32,
 }

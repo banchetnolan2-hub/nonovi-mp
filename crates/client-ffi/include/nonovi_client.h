@@ -45,7 +45,12 @@ enum {
     NV_EV_OWNERSHIP_GAINED = 8,  /* net_id, local_ref : la copie devient la nôtre */
     NV_EV_OWNERSHIP_LOST = 9,    /* net_id, local_ref : la nôtre devient une copie */
     NV_EV_REJECTED = 10,         /* text = ce que le serveur a refusé */
-    NV_EV_HOST_CHANGED = 11      /* client_id = nouvel hôte, -1 si personne */
+    NV_EV_HOST_CHANGED = 11,     /* client_id = nouvel hôte, -1 si personne */
+    NV_EV_DAMAGED = 12,          /* local_ref = mon personnage frappé, client_id = auteur,
+                                    values[0] = points de vie à retirer */
+    NV_EV_WORLD = 13             /* heure et météo de l'hôte : values[0] = heure, values[1] =
+                                    minute, net_id = météo précédente, local_ref = suivante,
+                                    values[2] = transition (0 à 1) */
 };
 
 typedef struct nv_event {
@@ -54,6 +59,7 @@ typedef struct nv_event {
     uint32_t local_ref;
     int32_t client_id;
     char text[128]; /* UTF-8, terminé par 0 */
+    float values[4]; /* selon le type d'événement */
 } nv_event;
 
 typedef struct nv_remote_info {
@@ -62,6 +68,9 @@ typedef struct nv_remote_info {
     uint64_t model; /* hachage 64 bits du modèle */
     int32_t owner;  /* id du joueur propriétaire, -1 si aucun */
     int32_t driver; /* véhicule : id du joueur au volant, -1 si personne */
+    uint64_t driver_model; /* trafic : modèle du conducteur IA chez le propriétaire, 0 sinon */
+    float health;   /* personnage : santé de 0 à 1 */
+    int32_t dead;   /* personnage : 1 s'il est mort chez son propriétaire */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -108,6 +117,15 @@ void nv_despawn(nv_client *c, uint32_t local_ref);
 void nv_set_driver(nv_client *c, uint32_t local_ref, int32_t driver);
 /* Demande à devenir propriétaire d'un véhicule distant (en prenant le volant). */
 void nv_take_ownership(nv_client *c, uint32_t net_id);
+/* Trafic possédé : modèle du conducteur IA (0 : aucun). */
+void nv_set_driver_model(nv_client *c, uint32_t local_ref, uint64_t model);
+/* Personnage possédé : santé (0 à 1) et mort (0 ou 1). Envoyé seulement s'il change. */
+void nv_set_health(nv_client *c, uint32_t local_ref, float health, int32_t dead);
+/* Coup porté à la copie du personnage distant net_id (points de vie perdus chez nous). */
+void nv_damage(nv_client *c, uint32_t net_id, float amount);
+/* Hôte : heure (0-23, 0-59) et météo (hachages, transition 0 à 1) de son monde. */
+void nv_set_world(nv_client *c, int32_t hour, int32_t minute, uint32_t weather_prev, uint32_t weather_next,
+                  float weather_blend);
 
 /* Entités distantes. */
 uint32_t nv_remote_count(nv_client *c);
