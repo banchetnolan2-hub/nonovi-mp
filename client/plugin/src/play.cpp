@@ -188,6 +188,12 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
         c.last_hp = hp;
     }
 
+    // Visible : rappelé toutes les 2 s (le jeu peut le recacher, et c'est peu coûteux).
+    if (now_s_ - c.shown_s >= 2.0) {
+        game_.show(c.handle);
+        c.shown_s = now_s_;
+    }
+
     // Marche.
     const float d = dist(here, target);
     const float speed = flat_speed(cmd.vel);

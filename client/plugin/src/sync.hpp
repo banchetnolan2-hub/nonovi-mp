@@ -82,7 +82,8 @@ private:
         Vec3 driver_spawn{};
         // Personnage copié : santé et marche (play.cpp).
         bool health_ready = false;
-        int32_t last_hp = -1; // santé mesurée à l'image précédente (-1 : à mesurer)
+        int32_t last_hp = -1;
+        double shown_s = -100.0; // dernier « rendre visible » (personnage) // santé mesurée à l'image précédente (-1 : à mesurer)
         bool dead = false;
         float walk_blend = 0.0f;      // allure demandée (0 : arrêté)
         double walk_sent_s = -1.0;    // dernière consigne de marche

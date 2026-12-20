@@ -86,14 +86,29 @@ void Sync::tick(double dt_s)
     log_status();
     if (!game_.ready())
         return;
+    // Durée de chaque étape : si mon traitement fige le jeu, le journal le dira.
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
     update_mine(dt_s);
     update_role();
+    const auto t1 = clock::now();
     if (role_ == Role::Host)
         update_traffic_host();
     else if (role_ == Role::Guest)
         update_traffic_guest();
+    const auto t2 = clock::now();
     update_copies(dt_s);
+    const auto t3 = clock::now();
     update_play();
+    const auto t4 = clock::now();
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (ms(t0, t4) > 250.0) {
+        char line[160];
+        std::snprintf(line, sizeof line,
+                      "mon traitement a pris %.0f ms (moi %.0f, trafic %.0f, copies %.0f, jeu à deux %.0f)", ms(t0, t4),
+                      ms(t0, t1), ms(t1, t2), ms(t2, t3), ms(t3, t4));
+        log(line);
+    }
 }
 
 // Toutes les 30 s, une ligne d'état dans le journal : de quoi comprendre après
@@ -439,6 +454,10 @@ void Sync::update_copies(double)
                 if (!c.seated || game_.vehicle_of(c.handle) != seat_in) {
                     game_.warp_into(c.handle, seat_in, -1);
                     c.seated = true;
+                }
+                if (now_s_ - c.shown_s >= 2.0) {
+                    game_.show(c.handle);
+                    c.shown_s = now_s_;
                 }
                 continue; // sa position est celle du véhicule
             }
