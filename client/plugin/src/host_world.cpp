@@ -46,7 +46,9 @@ constexpr double kGuestClearPeriod = 2.0;    // retrait global du trafic chez l'
 constexpr float kSweepRange = 90.0f;         // l'invité nettoie jusqu'à cette distance
 constexpr float kWideClearRadius = 400.0f;   // grande zone vidée par le jeu (invité)
 constexpr double kWideClearPeriod = 5.0;
-constexpr double kNearbyScanPeriod = 0.5;    // liste des entités autour de moi (s)
+constexpr double kNearbyScanPeriod = 0.5;
+constexpr double kGeneratorsPeriod = 2.0;    // générateurs de voitures garées (invité)
+constexpr float kGeneratorsHalf = 1000.0f;    // liste des entités autour de moi (s)
 constexpr int kMaxRemovalsPerScan = 6;       // retraits par liste (invité)
 
 // Points de recherche autour de l'hôte (un par tick, à tour de rôle).
