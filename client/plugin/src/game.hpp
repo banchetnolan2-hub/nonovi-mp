@@ -1,0 +1,198 @@
+// Accès au jeu pour le client NonoVI : uniquement des natives documentées par
+// le SDK VISE 0.9.0 (en-têtes vise_game.hpp / vise_natives.hpp et
+// docs/natives-verified-1.0.2.1.md du dépôt VISE). Rien d'autre ne touche au
+// jeu. À n'appeler que depuis le tick de script (règle VISE).
+#pragma once
+
+#include <vise_game.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <optional>
+
+namespace nonovi {
+
+using vise::NativeHandle;
+using vise::Vec3;
+
+inline constexpr float kRadToDeg = 57.29577951308232f;
+inline constexpr float kDegToRad = 0.017453292519943295f;
+
+inline Vec3 scale(Vec3 v, float k) { return {v.x * k, v.y * k, v.z * k}; }
+inline float dist(Vec3 a, Vec3 b)
+{
+    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+inline bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+
+// Résultat d'une demande de création (VISE::_CREATE_VEHICLE / _CREATE_PED).
+enum class CreateResult { Accepted, Busy, Refused, Unavailable };
+
+class Game {
+public:
+    explicit Game(vise::Host host) : inv_(host)
+    {
+        // Natives propres à VISE : leur hachage se résout par leur nom.
+        uint64_t h = 0;
+        if (host.resolve_native_name("VISE::_CREATE_VEHICLE", &h) == VISE_OK)
+            create_vehicle_ = h;
+        if (host.resolve_native_name("VISE::_CREATE_PED", &h) == VISE_OK)
+            create_ped_ = h;
+    }
+
+    [[nodiscard]] bool ready() const { return inv_.ready(); }
+    [[nodiscard]] bool can_create_vehicles() const { return create_vehicle_.has_value(); }
+    [[nodiscard]] bool can_create_peds() const { return create_ped_.has_value(); }
+
+    // ---- joueur local ------------------------------------------------------
+    [[nodiscard]] NativeHandle my_ped() const { return vise::game::Player::local(inv_).ped_handle(); }
+
+    // Véhicule dans lequel est le ped (handle invalide s'il est à pied).
+    [[nodiscard]] NativeHandle vehicle_of(NativeHandle ped) const
+    {
+        if (!ped.valid())
+            return {};
+        return inv_.call<NativeHandle>(vise::natives::PED::GET_VEHICLE_PED_IS_USING, ped, false);
+    }
+
+    // Occupant actuel d'une place (-1 = conducteur). Le SDK propose
+    // Vehicle::ped_in_seat, mais il appelle GET_LAST_PED_IN_VEHICLE_SEAT
+    // (dernier occupant) : on veut l'occupant présent.
+    [[nodiscard]] NativeHandle ped_in_seat(NativeHandle veh, int32_t seat = -1) const
+    {
+        if (!veh.valid())
+            return {};
+        return inv_.call<NativeHandle>(vise::natives::VEHICLE::GET_PED_IN_VEHICLE_SEAT, veh, seat);
+    }
+
+    // ---- état d'une entité ---------------------------------------------------
+    [[nodiscard]] vise::game::Entity entity(NativeHandle h) const { return {inv_, h}; }
+    [[nodiscard]] bool exists(NativeHandle h) const { return entity(h).exists(); }
+
+    struct Kinematics {
+        Vec3 pos, rot_deg, vel;
+    };
+    [[nodiscard]] Kinematics read(NativeHandle h) const
+    {
+        const auto e = entity(h);
+        return {e.coords(), scale(e.rotation_rad(2), kRadToDeg), e.get_velocity(-1)};
+    }
+
+    // ---- modèles ---------------------------------------------------------------
+    void request_model(uint64_t model) const { (void)vise::game::Streaming(inv_).request_model(model); }
+    [[nodiscard]] bool model_loaded(uint64_t model) const
+    {
+        return vise::game::Streaming(inv_).has_model_loaded(model);
+    }
+    void release_model(uint64_t model) const { (void)vise::game::Streaming(inv_).release_model(model); }
+
+    // ---- création asynchrone ----------------------------------------------------
+    // Ni l'une ni l'autre ne renvoie l'entité : on la retrouve ensuite près du
+    // point demandé (find_new_vehicle / find_new_ped).
+    [[nodiscard]] CreateResult create_vehicle(uint64_t model, Vec3 pos, float heading_rad) const
+    {
+        if (!create_vehicle_)
+            return CreateResult::Unavailable;
+        const auto r = inv_.try_call<int32_t>(*create_vehicle_, model, pos, heading_rad);
+        if (!r)
+            return CreateResult::Unavailable; // native coupée par VISE après une faute
+        return *r == 1 ? CreateResult::Accepted : *r == 0 ? CreateResult::Busy : CreateResult::Refused;
+    }
+
+    [[nodiscard]] CreateResult create_ped(uint64_t model, Vec3 pos, float heading_rad) const
+    {
+        if (!create_ped_)
+            return CreateResult::Unavailable;
+        const auto r = inv_.try_call<int32_t>(*create_ped_, model, pos, heading_rad);
+        if (!r)
+            return CreateResult::Unavailable;
+        return *r == 1 ? CreateResult::Accepted : CreateResult::Busy;
+    }
+
+    // VEHICLE::GET_CLOSEST_VEHICLE ("v3,f32,u64,i32->h", vérifiée par désassemblage
+    // dans la doc VISE). Le sens exact de `flags` en 1.0.2.1 n'est pas documenté.
+    [[nodiscard]] NativeHandle closest_vehicle(Vec3 pos, float radius, uint64_t model, int32_t flags) const
+    {
+        return inv_.call<NativeHandle>(vise::natives::VEHICLE::GET_CLOSEST_VEHICLE, pos, radius, model, flags);
+    }
+
+    // PED::GET_CLOSEST_PED ("v3,f32,b,b,buf,b,b,b,b->b"), appelée comme le fait
+    // la bibliothèque npc_director de VISE.
+    [[nodiscard]] NativeHandle closest_ped(Vec3 pos, float radius) const
+    {
+        alignas(16) NativeHandle out{};
+        const bool found = inv_.call<bool>(vise::natives::PED::GET_CLOSEST_PED, pos, radius, true, true, &out, false,
+                                           false, false, false);
+        return found ? out : NativeHandle{};
+    }
+
+    // ---- copies distantes ----------------------------------------------------
+    // Une copie appartient à notre script : le jeu ne doit ni la recycler ni
+    // lui donner un comportement propre.
+    void adopt(NativeHandle h) const
+    {
+        (void)inv_.invoke_void(vise::natives::ENTITY::SET_ENTITY_AS_MISSION_ENTITY, h, true, true);
+    }
+
+    // Un ped copie ne réagit à rien (pas de fuite, pas de combat) et ne meurt
+    // pas chez nous : seul son propriétaire décide de son état.
+    void make_puppet_ped(NativeHandle h) const
+    {
+        (void)inv_.invoke_void(vise::natives::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, true);
+        const vise::game::Ped ped(inv_, h);
+        (void)ped.set_invincible(true);
+        (void)ped.set_can_ragdoll(false);
+    }
+
+    void remove(NativeHandle& h) const
+    {
+        if (h.valid())
+            (void)entity(h).delete_entity_safe(h, true);
+        h = {};
+    }
+
+    void warp_into(NativeHandle ped, NativeHandle veh, int32_t seat = -1) const
+    {
+        (void)vise::game::Task(inv_).warp_ped_into_vehicle(ped, veh, seat);
+    }
+
+    void pull_out(NativeHandle ped) const { (void)vise::game::Task(inv_).clear_ped_tasks_immediately(ped); }
+
+    // ---- application des commandes ---------------------------------------------
+    void steer(NativeHandle h, Vec3 rot_deg, Vec3 vel) const
+    {
+        const auto e = entity(h);
+        (void)e.set_rotation_rad(scale(rot_deg, kDegToRad), 2, false);
+        (void)e.set_velocity(vel);
+    }
+
+    void place(NativeHandle h, Vec3 pos, Vec3 rot_deg, Vec3 vel) const
+    {
+        const auto e = entity(h);
+        (void)e.set_coords(pos);
+        (void)e.set_rotation_rad(scale(rot_deg, kDegToRad), 2, false);
+        (void)e.set_velocity(vel);
+    }
+
+    // Un ped à pied est placé directement (les natives de vitesse ne pilotent
+    // pas sa locomotion) ; seul le cap compte.
+    void place_ped(NativeHandle h, Vec3 pos, float yaw_deg) const
+    {
+        const auto e = entity(h);
+        (void)e.set_coords(pos);
+        (void)e.set_heading_rad(yaw_deg * kDegToRad);
+    }
+
+    void freeze(NativeHandle h, bool frozen) const { (void)entity(h).freeze_entity_position(frozen); }
+
+    // ---- divers ------------------------------------------------------------------
+    [[nodiscard]] uint64_t model_of(NativeHandle h) const { return entity(h).model_hash(); }
+
+private:
+    vise::game::NativeInvoker inv_;
+    std::optional<uint64_t> create_vehicle_;
+    std::optional<uint64_t> create_ped_;
+};
+
+} // namespace nonovi

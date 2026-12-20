@@ -272,12 +272,31 @@ name = "nonovi-bot"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "nonovi-client",
  "nonovi-protocol",
  "nonovi-server",
  "nonovi-sync",
  "rand",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "nonovi-client"
+version = "0.1.0"
+dependencies = [
+ "nonovi-protocol",
+ "nonovi-sync",
+]
+
+[[package]]
+name = "nonovi-client-ffi"
+version = "0.1.0"
+dependencies = [
+ "nonovi-client",
+ "nonovi-protocol",
+ "nonovi-server",
+ "nonovi-sync",
 ]
 
 [[package]]

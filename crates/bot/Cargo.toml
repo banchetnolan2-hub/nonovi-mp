@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 nonovi-protocol.workspace = true
 nonovi-sync.workspace = true
+nonovi-client.workspace = true
 clap.workspace = true
 rand.workspace = true
 tracing.workspace = true

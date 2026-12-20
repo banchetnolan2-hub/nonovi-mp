@@ -1,0 +1,122 @@
+# nonovi-client — le client multijoueur dans le jeu
+
+Plugin VISE (`nonovi-client.asi`) qui relie le jeu au serveur `nonovi-server`.
+Il partage **votre personnage** et **le véhicule que vous conduisez**, et
+affiche **une copie** des personnages et véhicules des autres joueurs.
+
+## Qui fait quoi
+
+| Partie | Rôle | Où |
+| --- | --- | --- |
+| Client réseau (Rust) | Protocole, horloge, interpolation, corrections ; testé sans le jeu | `crates/client`, `crates/client-ffi` |
+| Synchronisation | Lit mes entités dans le jeu ; crée et pilote les copies | `src/sync.cpp` |
+| Accès au jeu | Uniquement des natives documentées du SDK VISE 0.9.0 | `src/game.hpp` |
+| Chargement, config, journal, diagnostic | `nonovi.ini`, `nonovi-client.log`, touche F7 | `src/plugin.cpp` |
+
+Rien d'autre du jeu n'est lu ou modifié. VODKA ne fournit aucune API
+multijoueur : le plugin passe par VISE, et le réseau est le nôtre (le test de
+l'étape 1 a montré qu'un plugin peut parler UDP vers une autre machine).
+
+## Ce que fait chaque tick
+
+1. **Réseau** : réception, envoi, événements du serveur.
+2. **Mes entités** : position, rotation et vitesse de mon personnage, puis du
+   véhicule que je conduis (place conducteur). Je fais autorité sur leur
+   physique. Un véhicule que je quitte reste partagé tant que je suis à moins
+   de 150 m ou que je l'ai quitté depuis moins de 2 min.
+3. **Copies des autres** :
+   - création en plusieurs ticks : chargement du modèle, puis
+     `VISE::_CREATE_VEHICLE` / `VISE::_CREATE_PED`, puis recherche de l'entité
+     créée près du point demandé (ces natives ne rendent pas l'entité) ;
+   - une seule création à la fois, pour ne pas confondre deux entités voisines ;
+   - un véhicule copie est **piloté par la vitesse** vers la pose interpolée,
+     recalé au-delà de 8 m, figé quand son propriétaire ne donne plus de
+     nouvelles ;
+   - un personnage copie est placé à chaque tick ; s'il conduit un véhicule
+     distant, il est assis au volant de la copie de ce véhicule ;
+   - les personnages copies ne réagissent à rien, sont invincibles et ne
+     tombent pas (seul leur propriétaire décide de leur état).
+4. **Prendre le volant d'une copie** : le plugin demande la propriété au
+   serveur. Il l'accorde si personne ne conduit ce véhicule ; la copie devient
+   alors votre véhicule et c'est vous qui l'envoyez aux autres.
+
+## Tester seul sur un PC
+
+Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
+`nonovi-server.exe`, `nonovi-bot.exe`).
+
+1. Lancez `nonovi-server.exe`. Si le pare-feu Windows pose la question,
+   autorisez les réseaux privés.
+2. Copiez `nonovi-client.asi` et `nonovi.ini` dans `vodka-win64\plugins\`.
+   Retirez `nonovi-probe.asi` s'il y est encore.
+3. Lancez le jeu, chargez votre partie et allez dans un endroit **dégagé et
+   plat** (un parking, par exemple). Le cadre de diagnostic en haut à gauche
+   doit afficher « NonoVI : joueur n°1 » en vert.
+4. Lancez `nonovi-bot.exe --follow --count 2`. Deux bots attendent de vous
+   voir, puis tournent autour de vous en voiture, à 20 et 28 m, à 36 km/h.
+   Avec `--walk`, leurs personnages marchent à côté de vous à la place.
+5. Ce qu'on doit voir : deux berlines qui tournent, conduites par un
+   personnage qui a votre apparence.
+   Pour tester la prise de volant, relancez les bots avec
+   `--follow --walk --speed 0` : leurs voitures restent garées près de vous,
+   sans conducteur. Montez dans l'une : le journal doit afficher « je deviens
+   propriétaire du véhicule … ».
+6. Ouvrez `http://127.0.0.1:7879/` pour le diagnostic du serveur.
+7. Envoyez-moi `vodka-win64\plugins\nonovi-client.log` et une capture du cadre
+   de diagnostic.
+
+## Lire le cadre de diagnostic (F7)
+
+| Ligne | Sens |
+| --- | --- |
+| `joueur n°… ping … délai … gigue …` | Connecté. Délai = retard volontaire d'affichage des autres (absorbe la gigue) |
+| `entités : X à moi, Y des autres (… en jeu, … en création, … échouées)` | Échouées en orange : une copie n'a pas pu être créée (raison dans le journal) |
+| `extrapolées / figées / écart max / recalages` | Extrapolées : données en retard ; figées : plus de données ; recalages : copie trop loin, replacée d'un coup |
+| dernières lignes | Les derniers messages du journal |
+
+## Limites connues (à vérifier en jeu)
+
+- **Animations** : un personnage à pied est déplacé sans animation de marche
+  (il glisse). Les natives de tâche de déplacement viendront après.
+- **Recherche de l'entité créée** : le paramètre `flags` de
+  `GET_CLOSEST_VEHICLE` n'est pas documenté pour ce jeu ; le plugin essaie 0
+  puis 70 et écrit dans le journal laquelle a fonctionné. Si un véhicule
+  identique est garé tout près du point de création, il peut être pris pour la
+  copie.
+- **Personnages copies** : `GET_CLOSEST_PED` ne renvoie que le plus proche ;
+  si un passant est plus près, la création échoue et sera retentée (3 essais).
+- **Collisions** : les copies ont des collisions. Un choc entre ma voiture et
+  une copie est vu différemment des deux côtés tant que le propriétaire de la
+  copie ne l'a pas renvoyé (un aller-retour réseau).
+- **Trafic ambiant** : chaque joueur a encore son propre trafic. C'est
+  l'étape suivante (monde de l'hôte).
+- À la fermeture du jeu, aucune native n'est permise : les copies ne sont pas
+  supprimées une à une, le jeu les libère en quittant.
+
+## Compiler
+
+Avec Visual Studio 2022 (charge « Développement Desktop en C++ ») et Rust
+([rustup.rs](https://rustup.rs)) :
+
+```powershell
+cd client\plugin
+cmake --preset vs2022
+cmake --build --preset release
+# -> build\Release\nonovi-client.asi
+```
+
+CMake lance `cargo` pour la bibliothèque Rust, puis lie tout dans un seul
+`.asi` sans DLL à côté (runtime C statique, réglé dans `.cargo/config.toml`).
+Compilez en Release : la configuration Debug utilise un runtime C différent
+de celui de la bibliothèque Rust.
+
+Depuis Linux, la même chose avec MinGW :
+
+```sh
+cmake -S client/plugin -B build-mingw -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix
+cmake --build build-mingw
+```
+
+Les en-têtes du SDK VISE sont figés sur la version 0.9.0 installée chez les
+joueurs : un SDK plus récent annoncerait une ABI que VISE 0.9.0 refuserait.

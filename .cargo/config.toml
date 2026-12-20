@@ -1,0 +1,6 @@
+# Sous Windows (MSVC), la bibliothèque Rust est liée dans le plugin, qui utilise
+# le runtime C statique (/MT) pour ne dépendre d'aucune DLL de Visual C++.
+# Les deux doivent utiliser le même runtime. Les .exe (serveur, bots) en
+# profitent aussi : ils tournent sans installer le redistribuable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
