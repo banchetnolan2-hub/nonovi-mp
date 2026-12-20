@@ -46,16 +46,17 @@ l'étape 1 a montré qu'un plugin peut parler UDP vers une autre machine).
 Le premier joueur connecté est **l'hôte** ; s'il part, le plus ancien des
 joueurs restants le remplace. Le cadre de diagnostic affiche le rôle.
 
-- **Hôte** : son trafic est celui de tous. Le plugin repère les voitures que
-  son jeu crée (événement `vise:vehicle_spawn` de VISE, puis
-  `GET_CLOSEST_VEHICLE` avec le modèle et la position, comme pour les copies)
-  dans un rayon de 120 m, et les partage (au plus 40). Au-delà de 150 m, ou
+- **Hôte** : son trafic est celui de tous. Le plugin liste les voitures autour
+  de lui (`GET_PED_NEARBY_VEHICLES`, portée 50-66 m, deux fois par seconde ;
+  plus les créations signalées par l'événement `vise:vehicle_spawn`, s'il y en
+  a), une fois le jeu chargé depuis 5 s, et les partage (au plus 40). Au-delà de 150 m, ou
   si le jeu les retire, elles ne sont plus partagées. L'IA de son jeu les
   conduit ; il fait autorité sur leur physique.
 - **Invité** : son jeu ne crée plus de trafic ni de passants (densité 0 à
   chaque image). Ce qui existait déjà est retiré : le trafic toutes les 2 s, et
-  un balayage autour de lui (90 m) supprime les voitures garées et les piétons
-  du jeu. Jamais retirés : les joueurs, les copies, les entités de mission, les
+  la liste des voitures et piétons autour de lui (`GET_PED_NEARBY_VEHICLES` /
+  `GET_PED_NEARBY_PEDS`) sert à retirer ceux du jeu. Ne jamais appeler
+  `GET_CLOSEST_VEHICLE` avec le modèle 0 : le jeu plante (test du 20/12). Jamais retirés : les joueurs, les copies, les entités de mission, les
   peds de scénario (vendeurs) et toute voiture où se trouve un joueur. Il voit à la place les voitures de
   l'hôte, et peut en prendre le volant (le serveur lui en donne la propriété).
 - **Départ de l'hôte** : le nouvel hôte reçoit la propriété de ce trafic, que

@@ -8,8 +8,8 @@
 //    son propre véhicule ; l'IA de son jeu les conduit.
 //  - Invité : son jeu ne crée plus de trafic ni de passants (densité 0 à chaque
 //    image). Ce qui existait déjà (voitures garées, passants, trafic restant) est
-//    retiré : un retrait global toutes les 2 s, plus un balayage autour de lui
-//    qui supprime une voiture et un piéton du jeu par tick. Il affiche à la place des copies des
+//    retiré : un retrait global toutes les 2 s, plus la liste des voitures et
+//    piétons autour de lui (deux fois par seconde, 6 retraits au plus à chaque fois). Il affiche à la place des copies des
 //    véhicules de l'hôte, pilotées comme les autres copies.
 //  - Si l'hôte part, le serveur désigne le plus ancien des joueurs restants, qui
 //    reçoit la propriété de ce trafic (événement « propriété gagnée » déjà géré).
@@ -17,9 +17,9 @@
 // Repérage du trafic chez l'hôte : VISE signale chaque création de véhicule par
 // le jeu (événement « vise:vehicle_spawn », avec modèle et position, sans
 // l'entité). On retrouve l'entité comme pour les copies : GET_CLOSEST_VEHICLE
-// avec ce modèle, près de cette position (méthode vérifiée en jeu). En
-// complément, une recherche sans modèle autour de l'hôte est essayée ; on ne sait
-// pas encore si ce jeu l'accepte, le journal le dira.
+// avec ce modèle, près de cette position (méthode vérifiée en jeu). En pratique
+// le jeu n'en signale aucune pour son trafic (0 au test du 20/12) : l'essentiel
+// vient de la liste des véhicules autour de l'hôte (GET_PED_NEARBY_VEHICLES).
 #include "sync.hpp"
 
 #include <algorithm>
@@ -39,17 +39,14 @@ constexpr double kCandidateMinAge = 0.1;     // le véhicule apparaît un tick o
 constexpr double kCandidateMaxAge = 3.0;
 constexpr float kCandidateRadius = 6.0f;
 constexpr int32_t kFindFlags = 70;           // valeur qui a fonctionné en jeu pour les copies
-constexpr float kProbeRadius = 25.0f;
 constexpr double kReadyDelay = 5.0;          // attente après la fin du chargement (s)
 constexpr int kMaxLookupsPerTick = 4;        // recherches de véhicules signalés par tick
 constexpr double kGuestClearPeriod = 2.0;    // retrait global du trafic chez l'invité (s)
 constexpr float kSweepRange = 90.0f;         // l'invité nettoie jusqu'à cette distance
+constexpr double kNearbyScanPeriod = 0.5;    // liste des entités autour de moi (s)
+constexpr int kMaxRemovalsPerScan = 6;       // retraits par liste (invité)
 
 // Points de recherche autour de l'hôte (un par tick, à tour de rôle).
-constexpr std::array<std::array<float, 2>, 9> kProbe{{
-    {0, 0}, {40, 0}, {-40, 0}, {0, 40}, {0, -40}, {80, 0}, {-80, 0}, {0, 80}, {0, -80},
-}};
-
 // Lecture minimale du JSON produit par VISE (core/src/spawn_intercept.cpp) :
 // {"kind":"vehicle","source":"game_hook","action":"allow","model":"0x…",…,"x":1.0,"y":2.0,"z":3.0,…}
 std::string_view json_string(std::string_view j, std::string_view key)
@@ -186,21 +183,19 @@ void Sync::update_traffic_host()
         }
     }
 
-    // 2. Recherche sans modèle autour de l'hôte (non vérifiée sur ce jeu). Le
-    //    journal note le premier essai : s'il bloque le jeu, ce sera la dernière ligne.
-    if (!probe_tried_) {
-        probe_tried_ = true;
-        log("essai de la recherche de voitures sans modèle");
-    }
-    const auto& p = kProbe[probe_index_++ % kProbe.size()];
-    const NativeHandle v = game_.closest_vehicle({me.x + p[0], me.y + p[1], me.z}, kProbeRadius, 0, kFindFlags);
-    if (v.valid() && !handle_in_use(v)) {
+    // 2. Véhicules du jeu autour de l'hôte (GET_PED_NEARBY_VEHICLES), deux fois
+    //    par seconde. GET_CLOSEST_VEHICLE sans modèle n'est plus utilisée : elle
+    //    faisait planter le jeu (fautes répétées dans le code du jeu, test du 20/12).
+    if (now_s_ - nearby_scan_s_ >= kNearbyScanPeriod) {
+        nearby_scan_s_ = now_s_;
+        const auto found = game_.nearby_vehicles(my_ped_);
         if (!probe_logged_) {
             probe_logged_ = true;
-            log("la recherche de voitures sans modèle fonctionne : le trafic déjà présent est partagé");
+            log("recherche des voitures autour de moi : " + std::to_string(found.size()) + " trouvées");
         }
-        if (dist(game_.entity(v).coords(), me) <= kAdoptRange)
-            share_ambient(v, game_.model_of(v));
+        for (const NativeHandle v : found)
+            if (!handle_in_use(v) && dist(game_.entity(v).coords(), me) <= kAdoptRange)
+                share_ambient(v, game_.model_of(v));
     }
 
     // 3. Portée : le trafic trop loin de moi ou disparu n'est plus partagé.
@@ -232,20 +227,26 @@ void Sync::update_traffic_guest()
     // seulement une fois le jeu chargé.
     if (!world_ready())
         return;
-    if (!probe_tried_) {
-        probe_tried_ = true;
-        log("essai du nettoyage autour de moi (recherche sans modèle)");
-    }
     const Vec3 me = game_.entity(my_ped_).coords();
-    const auto& p = kProbe[probe_index_++ % kProbe.size()];
-    const Vec3 at{me.x + p[0], me.y + p[1], me.z};
-
-    const NativeHandle v = game_.closest_vehicle(at, kProbeRadius, 0, kFindFlags);
-    if (v.valid() && dist(game_.entity(v).coords(), me) <= kSweepRange && remove_world_vehicle(v))
-        ++guest_removed_;
-    const NativeHandle ped = game_.closest_ped(at, kProbeRadius);
-    if (ped.valid() && dist(game_.entity(ped).coords(), me) <= kSweepRange && remove_world_ped(ped))
-        ++guest_removed_;
+    if (now_s_ - nearby_scan_s_ >= kNearbyScanPeriod) {
+        nearby_scan_s_ = now_s_;
+        if (!probe_logged_) {
+            probe_logged_ = true;
+            log("nettoyage autour de moi : " + std::to_string(game_.nearby_vehicles(my_ped_).size()) +
+                " voitures et " + std::to_string(game_.nearby_peds(my_ped_).size()) + " piétons vus");
+        }
+        int budget = kMaxRemovalsPerScan;
+        for (const NativeHandle v : game_.nearby_vehicles(my_ped_))
+            if (budget > 0 && dist(game_.entity(v).coords(), me) <= kSweepRange && remove_world_vehicle(v)) {
+                ++guest_removed_;
+                --budget;
+            }
+        for (const NativeHandle ped : game_.nearby_peds(my_ped_))
+            if (budget > 0 && dist(game_.entity(ped).coords(), me) <= kSweepRange && remove_world_ped(ped)) {
+                ++guest_removed_;
+                --budget;
+            }
+    }
 
     // Journal : la première fois, puis toutes les 50 entités.
     if (guest_removed_ > 0 && (guest_removed_logged_ == 0 || guest_removed_ - guest_removed_logged_ >= 50)) {
@@ -261,7 +262,7 @@ void Sync::update_traffic_guest()
 // scénario (vendeurs : les magasins en ont besoin).
 bool Sync::remove_world_ped(NativeHandle ped)
 {
-    if (handle_in_use(ped) || game_.is_player_ped(ped) || game_.is_mission_entity(ped) || game_.uses_scenario(ped))
+    if (!game_.exists(ped) || handle_in_use(ped) || game_.is_player_ped(ped) || game_.is_mission_entity(ped) || game_.uses_scenario(ped))
         return false;
     if (game_.vehicle_of(ped).valid())
         return false; // dans une voiture : retiré avec elle
@@ -274,7 +275,7 @@ bool Sync::remove_world_ped(NativeHandle ped)
 // d'eux est un joueur ou ne peut pas être retiré, on laisse la voiture.
 bool Sync::remove_world_vehicle(NativeHandle veh)
 {
-    if (handle_in_use(veh) || game_.is_mission_entity(veh))
+    if (!game_.exists(veh) || handle_in_use(veh) || game_.is_mission_entity(veh))
         return false;
     const int32_t seats = std::clamp(game_.passenger_seats(veh), 0, 15);
     std::array<NativeHandle, 17> riders{};

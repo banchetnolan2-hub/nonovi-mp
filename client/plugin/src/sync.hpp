@@ -125,11 +125,10 @@ private:
     Role role_ = Role::Unknown;
     std::vector<Candidate> candidates_; // véhicules signalés, à retrouver dans le jeu
     int spawn_events_ = 0;
-    size_t probe_index_ = 0;
     bool probe_logged_ = false;
     double ready_since_s_ = -1.0; // jeu chargé et personnage partagé depuis (s)
     bool ready_logged_ = false;
-    bool probe_tried_ = false;
+    double nearby_scan_s_ = -1.0;
     double guest_clear_s_ = 0.0;  // dernier retrait global du trafic (invité)
     int guest_removed_ = 0;       // entités du jeu retirées chez l'invité
     int guest_removed_logged_ = 0;
