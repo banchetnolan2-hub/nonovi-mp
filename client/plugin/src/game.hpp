@@ -156,11 +156,18 @@ public:
         h = {};
     }
 
-    // Point rose sur la carte et la mini-carte, attaché à l'entité (MAP::BLIP_ADD_FOR_ENTITY,
-    // style de débogage documenté par le SDK). Renvoie 0 en cas d'échec.
+    // Point rouge sur la carte et la mini-carte, attaché à l'entité
+    // (MAP::BLIP_ADD_FOR_ENTITY). Seul le style « waypoint » est dessiné par ce
+    // jeu (bibliothèque game_ui de VISE) ; la couleur est imposée ensuite par
+    // MAP::_BLIP_OVERRIDE_COLOUR. Renvoie 0 si le jeu n'a pas créé de point.
     [[nodiscard]] int32_t add_marker(NativeHandle h) const
     {
-        return vise::game::Map(inv_).add_blip_for_entity(vise::game::Map::kBlipStyleDebugPink, h);
+        constexpr uint32_t kStyleWaypoint = 0x85C4987Bu; // joaat32("BLIP_STYLE_WAYPOINT")
+        constexpr uint32_t kColorRed = 0x333FC632u;      // joaat32("COLOR_RED")
+        const int32_t blip = vise::game::Map(inv_).add_blip_for_entity(kStyleWaypoint, h);
+        if (blip != 0)
+            (void)inv_.call<bool>(vise::natives::MAP::_BLIP_OVERRIDE_COLOUR, blip, true, kColorRed);
+        return blip;
     }
     void remove_marker(int32_t& blip) const
     {
