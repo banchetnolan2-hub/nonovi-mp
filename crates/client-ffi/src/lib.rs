@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nonovi_client::udp::UdpClient;
 use nonovi_client::Event;
-use nonovi_protocol::{EntityKind, WorldInfo};
+use nonovi_protocol::{EntityKind, WorldInfo, MAX_OUTFIT_ITEMS};
 use nonovi_sync::{Command, Mode};
 
 static INTERNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -83,6 +83,9 @@ pub struct NvRemoteInfo {
     /// Personnage : santé de 0 à 1, et 1 s'il est mort chez son propriétaire.
     pub health: f32,
     pub dead: i32,
+    /// Personnage : nombre d'éléments de sa tenue (0 : inconnue), à lire
+    /// avec `nv_remote_outfit`.
+    pub outfit_count: u32,
 }
 
 #[repr(C)]
@@ -318,6 +321,38 @@ pub unsafe extern "C" fn nv_set_health(c: *mut NvClient, local_ref: u32, health:
     })
 }
 
+/// Personnage possédé : vêtements portés (`n` éléments de collection de
+/// tenue, au plus `MAX_OUTFIT_ITEMS` gardés). Envoyé seulement s'ils changent.
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_outfit(c: *mut NvClient, local_ref: u32, items: *const u64, n: u32) {
+    guard((), || {
+        let Some(c) = (unsafe { client(c) }) else { return };
+        let n = (n as usize).min(MAX_OUTFIT_ITEMS);
+        let list: Vec<u64> = if items.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(items, n) }.to_vec()
+        };
+        c.udp.client.set_info(local_ref, |i| i.outfit = list);
+    })
+}
+
+/// Tenue du personnage distant `net_id` : copie au plus `cap` éléments dans
+/// `out` et renvoie leur nombre total (0 si inconnue).
+#[no_mangle]
+pub unsafe extern "C" fn nv_remote_outfit(c: *mut NvClient, net_id: u32, out: *mut u64, cap: u32) -> u32 {
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else { return 0 };
+        let Some(r) = c.udp.client.remotes.get(&net_id) else { return 0 };
+        let list = &r.info.outfit;
+        if !out.is_null() {
+            let k = list.len().min(cap as usize);
+            unsafe { std::ptr::copy_nonoverlapping(list.as_ptr(), out, k) };
+        }
+        list.len() as u32
+    })
+}
+
 /// Coup porté à la copie du personnage distant `net_id` (points de vie perdus).
 #[no_mangle]
 pub unsafe extern "C" fn nv_damage(c: *mut NvClient, net_id: u32, amount: f32) {
@@ -379,6 +414,7 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             driver_model: r.info.driver_model,
             health: if r.info.version == 0 { 1.0 } else { r.info.health },
             dead: i32::from(r.info.dead),
+            outfit_count: r.info.outfit.len() as u32,
         };
         1
     })

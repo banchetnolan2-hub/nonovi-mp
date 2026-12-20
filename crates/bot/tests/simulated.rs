@@ -297,6 +297,40 @@ fn late_joiner_receives_existing_entities() {
     assert_eq!(sim.clients[1].1.remotes.len(), 2, "malgré 10 % de perte, le canal fiable livre tout");
 }
 
+/// Vêtements : la tenue complète d'un personnage (64 éléments, la plus grosse
+/// permise) arrive chez l'autre joueur et chez celui qui rejoint après coup,
+/// malgré les pertes ; une liste trop longue est coupée par le serveur.
+#[test]
+fn outfit_reaches_others_and_late_joiners() {
+    let mut sim = Sim::new(Link { latency_us: 40_000, jitter_us: 10_000, loss: 0.1 }, 11);
+    sim.add("alice", "");
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let ped = sim.clients[0].1.spawn(EntityKind::Player, 5);
+    // Des valeurs proches de u64::MAX : le pire cas en taille encodée.
+    let outfit: Vec<u64> = (0..MAX_OUTFIT_ITEMS as u64).map(|i| u64::MAX - i).collect();
+    sim.clients[0].1.set_info(ped, |i| i.outfit = outfit.clone());
+    sim.run(1_500_000, &mut |i, c, t| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(ped, pos, rot, vel);
+        }
+    });
+    let ped_net = sim.clients[0].1.net_id(ped).unwrap();
+    assert_eq!(sim.clients[1].1.remotes[&ped_net].info.outfit, outfit, "Bob voit la tenue d'Alice");
+    assert_eq!(sim.clients[0].1.packets_too_big, 0, "la tenue tient dans un paquet");
+
+    sim.add("carol", "");
+    sim.run(2_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.clients[2].1.remotes[&ped_net].info.outfit, outfit, "Carol, arrivée après, la voit aussi");
+
+    // Trop long : le serveur garde les MAX_OUTFIT_ITEMS premiers.
+    let long: Vec<u64> = (0..100).collect();
+    sim.clients[0].1.set_info(ped, |i| i.outfit = long.clone());
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.clients[1].1.remotes[&ped_net].info.outfit, long[..MAX_OUTFIT_ITEMS].to_vec());
+}
+
 /// Monde de l'hôte : seul l'hôte partage son trafic, et s'il part, le plus
 /// ancien des joueurs restants devient hôte et reprend ses véhicules du trafic.
 #[test]

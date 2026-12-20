@@ -100,6 +100,7 @@ void Sync::tick(double dt_s)
     update_copies(dt_s);
     const auto t3 = clock::now();
     update_play();
+    update_travel();
     const auto t4 = clock::now();
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     if (ms(t0, t4) > 250.0) {
@@ -120,14 +121,15 @@ void Sync::log_status()
     status_logged_s_ = now_s_;
     nv_status st{};
     nv_get_status(client_, &st);
-    char line[200];
+    char line[260];
     std::snprintf(line, sizeof line,
-                  "état : %s, ping %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, recalages %u, "
-                  "erreurs réseau %llu, internes %llu",
-                  st.connected ? "connecté" : "non connecté", st.rtt_ms, st.owned, st.remotes, copies_.size(),
-                  st.stale, st.snaps, static_cast<unsigned long long>(st.io_errors),
+                  "état : %s, ping %.0f ms, délai %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, "
+                  "recalages %u, personnages téléportés %d, erreurs réseau %llu, internes %llu",
+                  st.connected ? "connecté" : "non connecté", st.rtt_ms, st.delay_ms, st.owned, st.remotes,
+                  copies_.size(), st.stale, st.snaps, ped_snaps_, static_cast<unsigned long long>(st.io_errors),
                   static_cast<unsigned long long>(st.internal_errors));
     log(line);
+    ped_snaps_ = 0;
 }
 
 // ---- événements du serveur ---------------------------------------------------
@@ -159,17 +161,30 @@ void Sync::handle_events()
             copies_.clear();
             candidates_.clear();
             player_pos_.clear();
+            player_target_.clear();
+            player_yaw_.clear();
+            names_.clear(); // le serveur renvoie la liste des joueurs à la reconnexion
+            host_id_ = -1;
+            if (travel_ != Travel::None) {
+                game_.stop_load_scene();
+                travel_ = Travel::None;
+            }
             my_id_ = -1;
             my_ped_ref_ = 0;
             my_ped_model_ = 0;
             driving_ = false;
             world_applied_logged_ = false;
+            my_outfit_.clear(); // renvoyée dès que mon personnage est repartagé
             break;
         case NV_EV_PLAYER_JOINED:
+            names_[e.client_id] = text;
             log(text + " a rejoint la partie (n°" + std::to_string(e.client_id) + ")");
             break;
         case NV_EV_PLAYER_LEFT:
-            log("le joueur n°" + std::to_string(e.client_id) + " est parti");
+            log(player_name(e.client_id) + " (n°" + std::to_string(e.client_id) + ") est parti");
+            names_.erase(e.client_id);
+            player_target_.erase(e.client_id);
+            player_yaw_.erase(e.client_id);
             break;
         case NV_EV_SPAWNED:
             if (e.local_ref != 0)
@@ -207,8 +222,7 @@ void Sync::handle_events()
                 c.kind = it->second.kind;
                 c.handle = it->second.handle;
                 c.model = game_.model_of(c.handle);
-                c.marker_pos = game_.entity(c.handle).coords();
-                c.marker = game_.add_marker(c.marker_pos);
+                c.marker_pos = game_.entity(c.handle).coords(); // véhicule : pas de point sur la carte
                 c.phase = Phase::Live;
                 c.since_s = now_s_;
                 c.driver = it->second.puppet_driver;
@@ -220,6 +234,7 @@ void Sync::handle_events()
             }
             break;
         case NV_EV_HOST_CHANGED:
+            host_id_ = e.client_id;
             if (e.client_id >= 0)
                 log("hôte de la partie : joueur n°" + std::to_string(e.client_id));
             break;
@@ -341,6 +356,7 @@ void Sync::set_phase(Copy& c, Phase p) const
 void Sync::drop(Copy& c) const
 {
     drop_driver(c);
+    drop_outfit(c);
     game_.remove_marker(c.marker);
     game_.remove(c.handle);
 }
@@ -438,6 +454,10 @@ void Sync::update_copies(double)
         }
         if (nv_remote_command(client_, r.net_id, live ? &here_nv : nullptr, &cmd) != 1 || cmd.cmd == NV_CMD_NONE)
             continue; // aucun état reçu : on ne sait pas encore où la créer
+        if (c.kind == NV_KIND_PLAYER && r.owner >= 0) { // pour le menu F2 et l'arrivée chez l'hôte
+            player_target_[r.owner] = v(cmd.pos);
+            player_yaw_[r.owner] = cmd.rot_deg.z;
+        }
 
         if (!live) {
             advance_spawn(r.net_id, c, v(cmd.pos), cmd.rot_deg.z);
@@ -566,10 +586,17 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
                 game_.make_puppet_ped(found);
             game_.release_model(c.model);
             c.marker_pos = game_.entity(found).coords();
-            c.marker = game_.add_marker(c.marker_pos);
+            // Point sur la carte pour les joueurs seulement. Vu en jeu (20/12) :
+            // un point par voiture du trafic couvrait la carte de l'invité de
+            // dizaines de points roses qui cachaient celui du joueur.
+            if (!vehicle)
+                c.marker = game_.add_marker(c.marker_pos);
             set_phase(c, Phase::Live);
-            log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : "") +
-                (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
+            if (vehicle)
+                log("copie " + who + " créée (recherche flags=" + std::to_string(flags) + ")");
+            else
+                log("copie " + who + " créée" +
+                    (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
         } else if (in_phase > kFindTimeout) {
             log("copie " + who + " : créée mais introuvable près du point demandé");
             set_phase(c, Phase::Failed);
@@ -605,6 +632,9 @@ HudSnapshot Sync::snapshot() const
     s.spawn_events = spawn_events_;
     s.removed = guest_removed_;
     s.recent = recent_;
+    s.players = players_;
+    s.travel = travel_text_;
+    s.land_on_host = land_on_host_;
     return s;
 }
 

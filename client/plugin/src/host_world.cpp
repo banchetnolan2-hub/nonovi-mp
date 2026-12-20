@@ -102,6 +102,7 @@ void Sync::update_role()
 {
     nv_status st{};
     nv_get_status(client_, &st);
+    host_id_ = st.connected ? st.host_id : -1;
     Role r = Role::Unknown;
     if (st.connected && st.host_id >= 0)
         r = st.host_id == st.client_id ? Role::Host : Role::Guest;
