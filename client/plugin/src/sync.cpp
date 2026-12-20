@@ -30,6 +30,7 @@ constexpr double kUnusedShareTime = 120.0;
 constexpr float kUnusedShareDistance = 150.0f;
 
 constexpr double kOwnershipRetry = 1.0;
+constexpr float kMarkerStep = 0.5f; // le point sur la carte suit la copie par pas de 0,5 m
 constexpr double kModelStableTime = 2.0; // modèle de mon personnage inchangé depuis (s)
 constexpr size_t kRecentLines = 6;
 
@@ -123,7 +124,8 @@ void Sync::handle_events()
                 c.kind = it->second.kind;
                 c.handle = it->second.handle;
                 c.model = game_.model_of(c.handle);
-                c.marker = game_.add_marker(c.handle);
+                c.marker_pos = game_.entity(c.handle).coords();
+                c.marker = game_.add_marker(c.marker_pos);
                 c.phase = Phase::Live;
                 c.since_s = now_s_;
                 copies_[e.net_id] = c;
@@ -320,6 +322,10 @@ void Sync::update_copies(double)
         if (live)
             here = game_.entity(c.handle).coords();
         const nv_vec3 here_nv = nv(here);
+        if (live && c.marker != 0 && dist(here, c.marker_pos) >= kMarkerStep) {
+            game_.move_marker(c.marker, here);
+            c.marker_pos = here;
+        }
         if (nv_remote_command(client_, r.net_id, live ? &here_nv : nullptr, &cmd) != 1 || cmd.cmd == NV_CMD_NONE)
             continue; // aucun état reçu : on ne sait pas encore où la créer
 
@@ -444,7 +450,8 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
             if (!vehicle)
                 game_.make_puppet_ped(found);
             game_.release_model(c.model);
-            c.marker = game_.add_marker(found);
+            c.marker_pos = game_.entity(found).coords();
+            c.marker = game_.add_marker(c.marker_pos);
             set_phase(c, Phase::Live);
             log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : "") +
                 (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
