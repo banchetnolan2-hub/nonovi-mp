@@ -60,6 +60,7 @@ fn status(c: *mut NvClient) -> NvStatus {
     let mut s = NvStatus {
         connected: 0,
         client_id: 0,
+        host_id: 0,
         rtt_ms: 0.0,
         delay_ms: 0.0,
         jitter_ms: 0.0,

@@ -47,7 +47,7 @@ set_target_properties(nonovi_client_ffi PROPERTIES
 add_dependencies(nonovi_client_ffi nonovi_client_rust)
 
 # ---- plugin ---------------------------------------------------------------------
-add_library(nonovi_client MODULE src/plugin.cpp src/sync.cpp)
+add_library(nonovi_client MODULE src/plugin.cpp src/sync.cpp src/host_world.cpp)
 target_include_directories(nonovi_client PRIVATE "${vise_sdk_SOURCE_DIR}/sdk/include")
 target_compile_features(nonovi_client PRIVATE cxx_std_20)
 target_link_libraries(nonovi_client PRIVATE nonovi_client_ffi ${RUST_SYSTEM_LIBS})

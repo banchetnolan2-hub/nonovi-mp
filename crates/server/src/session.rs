@@ -20,6 +20,8 @@ pub struct Config {
     pub max_entities_per_client: usize,
     /// Un véhicule sans propriétaire depuis ce délai est supprimé.
     pub orphan_timeout_us: u64,
+    /// Nombre maximal de véhicules du trafic partagés par l'hôte.
+    pub max_ambient: usize,
 }
 
 impl Default for Config {
@@ -32,6 +34,7 @@ impl Default for Config {
             timeout_us: 10_000_000,
             max_entities_per_client: 32,
             orphan_timeout_us: 300_000_000,
+            max_ambient: 48,
         }
     }
 }
@@ -82,6 +85,9 @@ pub struct Server {
     pub(crate) entities: BTreeMap<NetId, Entity>,
     next_client_id: ClientId,
     next_net_id: NetId,
+    /// Le joueur dont le monde fait référence : le premier arrivé, puis le plus
+    /// ancien des joueurs restants s'il part.
+    pub(crate) host: Option<ClientId>,
     tick_count: u64,
     pub(crate) events: VecDeque<(u64, String)>,
     pub(crate) counters: diagnostics::ServerCounters,
@@ -95,6 +101,7 @@ impl Server {
             entities: BTreeMap::new(),
             next_client_id: 1,
             next_net_id: 1,
+            host: None,
             tick_count: 0,
             events: VecDeque::new(),
             counters: Default::default(),
@@ -235,13 +242,19 @@ impl Server {
         }
         for (&net_id, e) in &self.entities {
             c.tx.push(Message::Spawned { net_id, kind: e.kind, model: e.model, owner: e.owner, local_ref: None });
-            if e.kind == EntityKind::Vehicle && e.info.version > 0 {
+            if e.kind.is_vehicle() && e.info.version > 0 {
                 c.tx.push(Message::VehicleChanged { net_id, info: e.info.clone() });
             }
         }
         self.broadcast_reliable(Message::PlayerJoined { client_id: id, name: name.clone() }, None);
+        if self.host.is_none() {
+            self.host = Some(id);
+            self.broadcast_reliable(Message::HostChanged { host: self.host }, None);
+        }
+        c.tx.push(Message::HostChanged { host: self.host });
         self.clients.insert(addr, c);
-        self.log(now_us, format!("{name} (#{id}) connecté depuis {addr}"));
+        let role = if self.host == Some(id) { ", hôte" } else { "" };
+        self.log(now_us, format!("{name} (#{id}) connecté depuis {addr}{role}"));
     }
 
     fn reject(&mut self, from: SocketAddr, what: String, now_us: u64) {
@@ -271,9 +284,20 @@ impl Server {
                 }
             }
             Message::SpawnRequest { local_ref, kind, model } => {
-                let owned = self.entities.values().filter(|e| e.owner == Some(me)).count();
-                if owned >= self.cfg.max_entities_per_client {
-                    return self.reject(from, format!("trop d'entités ({owned})"), now_us);
+                if kind == EntityKind::Ambient {
+                    if self.host != Some(me) {
+                        return self.reject(from, "seul l'hôte partage le trafic".into(), now_us);
+                    }
+                    let ambient = self.entities.values().filter(|e| e.kind == EntityKind::Ambient).count();
+                    if ambient >= self.cfg.max_ambient {
+                        return self.reject(from, format!("trop de véhicules du trafic ({ambient})"), now_us);
+                    }
+                } else {
+                    let owned =
+                        self.entities.values().filter(|e| e.owner == Some(me) && e.kind != EntityKind::Ambient).count();
+                    if owned >= self.cfg.max_entities_per_client {
+                        return self.reject(from, format!("trop d'entités ({owned})"), now_us);
+                    }
                 }
                 if kind == EntityKind::Player
                     && self.entities.values().any(|e| e.kind == EntityKind::Player && e.owner == Some(me))
@@ -340,7 +364,7 @@ impl Server {
                 let Some(e) = self.entities.get_mut(&net_id) else {
                     return self.reject(from, format!("propriété demandée sur une entité inconnue {net_id}"), now_us);
                 };
-                if e.kind != EntityKind::Vehicle {
+                if !e.kind.is_vehicle() {
                     return self.reject(from, format!("l'entité {net_id} n'est pas un véhicule"), now_us);
                 }
                 if e.owner == Some(me) {
@@ -397,13 +421,31 @@ impl Server {
     fn drop_client(&mut self, addr: SocketAddr, why: &str, now_us: u64) {
         let Some(c) = self.clients.remove(&addr) else { return };
         let id = c.id;
+        // Départ de l'hôte : le plus ancien des joueurs restants le remplace et
+        // reprend le trafic partagé (il le simule désormais chez lui).
+        let new_host = if self.host == Some(id) {
+            self.host = self.clients.values().min_by_key(|c| (c.joined_us, c.id)).map(|c| c.id);
+            Some(self.host)
+        } else {
+            None
+        };
         let mut despawned = Vec::new();
         let mut orphaned = Vec::new();
+        let mut migrated = Vec::new();
         let mut seats_changed = Vec::new();
         for (&net_id, e) in self.entities.iter_mut() {
             if e.owner == Some(id) {
                 if e.kind == EntityKind::Player {
                     despawned.push(net_id);
+                } else if e.kind == EntityKind::Ambient {
+                    match new_host.flatten() {
+                        Some(h) => {
+                            e.owner = Some(h);
+                            e.last_state = None;
+                            migrated.push((net_id, h));
+                        }
+                        None => despawned.push(net_id),
+                    }
                 } else {
                     // Le véhicule reste dans le monde, figé, jusqu'à ce qu'un autre joueur le prenne.
                     e.owner = None;
@@ -423,6 +465,13 @@ impl Server {
         }
         for net_id in &orphaned {
             self.broadcast_reliable(Message::OwnerChanged { net_id: *net_id, owner: None }, None);
+        }
+        for (net_id, h) in &migrated {
+            self.broadcast_reliable(Message::OwnerChanged { net_id: *net_id, owner: Some(*h) }, None);
+        }
+        if let Some(h) = new_host {
+            self.broadcast_reliable(Message::HostChanged { host: h }, None);
+            self.log(now_us, format!("nouvel hôte : {h:?}, {} véhicule(s) du trafic repris", migrated.len()));
         }
         for (net_id, info) in seats_changed {
             self.broadcast_reliable(Message::VehicleChanged { net_id, info }, None);
@@ -549,6 +598,11 @@ impl Server {
 
     pub fn entity_count(&self) -> usize {
         self.entities.len()
+    }
+
+    /// Hôte actuel de la session.
+    pub fn host(&self) -> Option<ClientId> {
+        self.host
     }
 
     /// Propriétaire actuel d'une entité (tests et diagnostic).

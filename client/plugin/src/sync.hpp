@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,9 @@ struct HudSnapshot {
     int copies_pending = 0;
     int copies_failed = 0;
     bool driving = false;
+    int role = 0;        // 0 : inconnu, 1 : hôte, 2 : invité
+    int traffic = 0;     // véhicules du trafic partagés (hôte) ou reçus (invité)
+    int spawn_events = 0; // créations de véhicules signalées par VISE (hôte)
     std::vector<std::string> recent; // derniers messages du journal
 };
 
@@ -42,6 +46,9 @@ public:
     Sync& operator=(const Sync&) = delete;
 
     void tick(double dt_s);
+    // Événement « vise:vehicle_spawn » de VISE (thread du tick) : un véhicule
+    // vient d'être créé par le jeu. Chez l'hôte, c'est ainsi qu'on découvre le trafic.
+    void on_vehicle_spawn_event(std::string_view payload_json);
     [[nodiscard]] HudSnapshot snapshot() const;
 
 private:
@@ -71,6 +78,19 @@ private:
         double unused_s = 0;      // temps depuis que je ne le conduis plus
     };
 
+    // Monde de l'hôte (host_world.cpp).
+    enum class Role { Unknown, Host, Guest };
+    struct Candidate {
+        uint64_t model = 0;
+        Vec3 pos{};
+        double seen_s = 0;
+    };
+    void update_role();
+    void update_traffic_host();
+    void update_traffic_guest();
+    void share_ambient(NativeHandle veh, uint64_t model);
+    [[nodiscard]] int traffic_count() const;
+
     void handle_events();
     void update_mine(double dt_s);
     void update_copies(double dt_s);
@@ -97,6 +117,12 @@ private:
     int find_flags_index_ = 0;
     bool driving_ = false;
     std::vector<std::string> recent_;
+
+    Role role_ = Role::Unknown;
+    std::vector<Candidate> candidates_; // véhicules signalés, à retrouver dans le jeu
+    int spawn_events_ = 0;
+    size_t probe_index_ = 0;
+    bool probe_logged_ = false;
 };
 
 } // namespace nonovi

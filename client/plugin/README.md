@@ -41,6 +41,39 @@ l'étape 1 a montré qu'un plugin peut parler UDP vers une autre machine).
    serveur. Il l'accorde si personne ne conduit ce véhicule ; la copie devient
    alors votre véhicule et c'est vous qui l'envoyez aux autres.
 
+## Monde de l'hôte (trafic partagé)
+
+Le premier joueur connecté est **l'hôte** ; s'il part, le plus ancien des
+joueurs restants le remplace. Le cadre de diagnostic affiche le rôle.
+
+- **Hôte** : son trafic est celui de tous. Le plugin repère les voitures que
+  son jeu crée (événement `vise:vehicle_spawn` de VISE, puis
+  `GET_CLOSEST_VEHICLE` avec le modèle et la position, comme pour les copies)
+  dans un rayon de 120 m, et les partage (au plus 40). Au-delà de 150 m, ou
+  si le jeu les retire, elles ne sont plus partagées. L'IA de son jeu les
+  conduit ; il fait autorité sur leur physique.
+- **Invité** : son jeu ne crée plus de trafic (densité 0 à chaque image) et le
+  trafic présent est retiré à l'arrivée. Il voit à la place les voitures de
+  l'hôte, et peut en prendre le volant (le serveur lui en donne la propriété).
+- **Départ de l'hôte** : le nouvel hôte reçoit la propriété de ce trafic, que
+  son jeu simule désormais (sans conducteur IA), et son propre trafic revient.
+
+Limites : les voitures du trafic n'ont pas de conducteur chez l'invité ; les
+invités ne voient de trafic que près de l'hôte (ce que son jeu a chargé) ; les
+copies se créent une par une (environ 0,5 s chacune) ; l'heure et la météo ne
+sont pas encore celles de l'hôte ; les piétons restent propres à chaque jeu.
+
+### Tester le monde de l'hôte seul
+
+- **Vous êtes l'invité** : lancez le serveur, puis
+  `nonovi-bot.exe --follow --count 1 --traffic 4 --seconds 0` **avant** de
+  charger votre partie. Le bot devient l'hôte. En jeu, votre trafic
+  disparaît et 4 berlines « du trafic » tournent autour de vous.
+- **Vous êtes l'hôte** : chargez votre partie d'abord, puis lancez
+  `nonovi-bot.exe --follow --count 1 --seconds 0`. Le cadre doit afficher
+  « je suis l'hôte, N voitures du trafic partagées », et
+  `http://127.0.0.1:7879/` la liste des entités « Ambient ».
+
 ## Tester seul sur un PC
 
 Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
@@ -89,8 +122,6 @@ Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
 - **Collisions** : les copies ont des collisions. Un choc entre ma voiture et
   une copie est vu différemment des deux côtés tant que le propriétaire de la
   copie ne l'a pas renvoyé (un aller-retour réseau).
-- **Trafic ambiant** : chaque joueur a encore son propre trafic. C'est
-  l'étape suivante (monde de l'hôte).
 - À la fermeture du jeu, aucune native n'est permise : les copies ne sont pas
   supprimées une à une, le jeu les libère en quittant.
 

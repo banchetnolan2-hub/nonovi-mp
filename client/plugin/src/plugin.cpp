@@ -52,6 +52,7 @@ struct State {
     vise_handle_t tick_handle{};
     vise_handle_t hud_handle{};
     vise_handle_t key_handle{};
+    vise_handle_t spawn_event_handle{};
     std::filesystem::path dir;
     Config cfg;
     nv_client* client = nullptr;
@@ -156,6 +157,16 @@ void start()
     g.sync = std::make_unique<nonovi::Sync>(*g.game, g.client, log_line);
 }
 
+// Création d'un véhicule par le jeu, signalée par VISE (thread du tick).
+void VISE_CALL on_vehicle_spawn(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    try {
+        if (g.sync)
+            g.sync->on_vehicle_spawn_event(vise::view(payload));
+    } catch (...) {
+    }
+}
+
 void VISE_CALL on_tick(void*, double dt)
 {
     try {
@@ -204,6 +215,15 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
         std::snprintf(buf, sizeof buf, "NonoVI : joueur n°%d   ping %.0f ms   délai %.0f ms   gigue %.0f ms",
                       st.client_id, st.rtt_ms, st.delay_ms, st.jitter_ms);
         lines.emplace_back(buf, 1);
+    }
+    if (s.role == 1) {
+        std::snprintf(buf, sizeof buf, "monde : je suis l'hôte, %d voitures du trafic partagées (%d créations vues)",
+                      s.traffic, s.spawn_events);
+        lines.emplace_back(buf, 0);
+    } else if (s.role == 2) {
+        std::snprintf(buf, sizeof buf, "monde : celui de l'hôte (n°%d), %d voitures de son trafic", st.host_id,
+                      s.traffic);
+        lines.emplace_back(buf, 0);
     }
     std::snprintf(buf, sizeof buf, "entités : %u à moi%s, %u des autres (%d en jeu, %d en création, %d échouées)",
                   st.owned, s.driving ? " (au volant)" : "", st.remotes, s.copies_live, s.copies_pending,
@@ -268,6 +288,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             log_line("pas d'affichage de diagnostic : VISE n'offre pas « overlay_draw »");
         if (api.has_keyboard())
             (void)api.register_key(&on_key, nullptr, &g.key_handle);
+        if (!api.has_events() ||
+            api.subscribe_event("vise:vehicle_spawn", &on_vehicle_spawn, nullptr, &g.spawn_event_handle) != VISE_OK)
+            log_line("événements de VISE indisponibles : en hôte, seul le trafic trouvé par recherche sera partagé");
         log_line("chargé (F7 : afficher ou masquer le diagnostic)");
         return VISE_OK;
     } catch (...) {
@@ -282,6 +305,8 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
             return;
         if (vise_handle_valid(g.key_handle))
             (void)g.host.unregister_key(g.key_handle);
+        if (vise_handle_valid(g.spawn_event_handle))
+            (void)g.host.unsubscribe_event(g.spawn_event_handle);
         if (vise_handle_valid(g.hud_handle))
             (void)g.host.unregister_hud(g.hud_handle);
         if (vise_handle_valid(g.tick_handle))

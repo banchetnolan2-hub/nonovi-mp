@@ -213,6 +213,21 @@ public:
 
     void freeze(NativeHandle h, bool frozen) const { (void)entity(h).freeze_entity_position(frozen); }
 
+    // ---- trafic ambiant (monde de l'hôte) -----------------------------------------
+    // Chez un invité : aucun véhicule du trafic ne doit apparaître. Les
+    // multiplicateurs de densité sont « pour cette image » : à rappeler à
+    // chaque tick (helpers Population du SDK VISE).
+    void suppress_traffic_this_frame() const
+    {
+        const vise::game::Population p(inv_);
+        (void)p.set_vehicle_density_this_frame(0.0f);
+        (void)p.set_random_vehicle_density_this_frame(0.0f);
+        (void)p.set_parked_vehicle_density_this_frame(0.0f);
+        (void)p.set_vehicle_density_on_roads_this_frame(0.0f);
+    }
+    // Retire d'un coup le trafic déjà présent (VEHICLE::_CLEAR_AMBIENT_VEHICLE_POPULATION).
+    void clear_traffic() const { (void)vise::game::Population(inv_).clear_ambient_vehicle_population(); }
+
     // ---- divers ------------------------------------------------------------------
     [[nodiscard]] uint64_t model_of(NativeHandle h) const { return entity(h).model_hash(); }
 

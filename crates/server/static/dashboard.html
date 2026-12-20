@@ -81,7 +81,7 @@ function render(d) {
     const tr = document.createElement('tr');
     const old = prev && prev.clients.find(x => x.id === c.id);
     const sps = old && dt > 0 ? (c.states_in - old.states_in) / dt : null;
-    cell(tr, `${c.name} (#${c.id})`, null, 0, true); cell(tr, c.addr, null, 0, true);
+    cell(tr, `${c.name} (#${c.id})${c.id === d.host ? ' ★ hôte' : ''}`, null, 0, true); cell(tr, c.addr, null, 0, true);
     cell(tr, c.rtt_ms, 'rtt_ms', 0); cell(tr, c.jitter_ms, 'jitter_ms', 1); cell(tr, c.loss_pct, 'loss_pct', 1);
     cell(tr, c.last_heard_ms, 'last_heard_ms'); cell(tr, sps, null, 1); cell(tr, c.interp_delay_ms, null, 0);
     cell(tr, c.remote_entities); cell(tr, c.extrapolating, 'extrapolating'); cell(tr, c.stale, 'stale');

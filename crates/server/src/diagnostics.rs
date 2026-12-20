@@ -66,6 +66,8 @@ pub struct Diagnostics {
     pub max_players: usize,
     pub entities: usize,
     pub send_rate_hz: u16,
+    /// Joueur dont le monde (trafic) fait référence.
+    pub host: Option<u16>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub packets_in: u64,
@@ -189,6 +191,7 @@ pub(crate) fn collect(s: &Server, now_us: u64) -> Diagnostics {
         max_players: s.cfg.max_players,
         entities: s.entities.len(),
         send_rate_hz: s.cfg.send_rate_hz,
+        host: s.host,
         bytes_in: s.counters.bytes_in,
         bytes_out: s.counters.bytes_out,
         packets_in: s.counters.packets_in,
