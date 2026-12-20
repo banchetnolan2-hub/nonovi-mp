@@ -34,6 +34,7 @@ l'étape 1 a montré qu'un plugin peut parler UDP vers une autre machine).
      nouvelles ;
    - un personnage copie est placé à chaque tick ; s'il conduit un véhicule
      distant, il est assis au volant de la copie de ce véhicule ;
+   - chaque copie a un point rose sur la carte et la mini-carte ;
    - les personnages copies ne réagissent à rien, sont invincibles et ne
      tombent pas (seul leur propriétaire décide de leur état).
 4. **Prendre le volant d'une copie** : le plugin demande la propriété au
@@ -58,7 +59,7 @@ Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
 5. Ce qu'on doit voir : deux berlines qui tournent, conduites par un
    personnage qui a votre apparence.
    Pour tester la prise de volant, relancez les bots avec
-   `--follow --walk --speed 0` : leurs voitures restent garées près de vous,
+   `--follow --walk --speed 0 --radius 6` : leurs voitures restent garées à 6 m de vous,
    sans conducteur. Montez dans l'une : le journal doit afficher « je deviens
    propriétaire du véhicule … ».
 6. Ouvrez `http://127.0.0.1:7879/` pour le diagnostic du serveur.

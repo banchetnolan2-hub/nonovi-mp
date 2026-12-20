@@ -96,7 +96,7 @@ void Sync::handle_events()
             break;
         case NV_EV_DESPAWNED:
             if (auto it = copies_.find(e.net_id); it != copies_.end()) {
-                game_.remove(it->second.handle);
+                drop(it->second);
                 copies_.erase(it);
                 log("copie " + std::to_string(e.net_id) + " supprimée (retirée par son propriétaire)");
             }
@@ -104,6 +104,7 @@ void Sync::handle_events()
         case NV_EV_OWNERSHIP_GAINED:
             if (auto it = copies_.find(e.net_id); it != copies_.end() && it->second.handle.valid()) {
                 Copy& c = it->second;
+                game_.remove_marker(c.marker);
                 if (c.frozen)
                     game_.freeze(c.handle, false);
                 owned_[e.local_ref] = Owned{c.kind, c.handle, -2, 0};
@@ -121,6 +122,7 @@ void Sync::handle_events()
                 c.kind = it->second.kind;
                 c.handle = it->second.handle;
                 c.model = game_.model_of(c.handle);
+                c.marker = game_.add_marker(c.handle);
                 c.phase = Phase::Live;
                 c.since_s = now_s_;
                 copies_[e.net_id] = c;
@@ -222,6 +224,12 @@ void Sync::set_phase(Copy& c, Phase p) const
     c.fresh = true;
 }
 
+void Sync::drop(Copy& c) const
+{
+    game_.remove_marker(c.marker);
+    game_.remove(c.handle);
+}
+
 bool Sync::spawn_in_progress() const
 {
     return std::any_of(copies_.begin(), copies_.end(),
@@ -264,7 +272,7 @@ void Sync::update_copies(double)
     // Copies dont l'entité a disparu sans événement (sécurité).
     for (auto it = copies_.begin(); it != copies_.end();) {
         if (!alive.count(it->first)) {
-            game_.remove(it->second.handle);
+            drop(it->second);
             it = copies_.erase(it);
         } else {
             ++it;
@@ -286,6 +294,7 @@ void Sync::update_copies(double)
 
         if (c.phase == Phase::Live && !game_.exists(c.handle)) {
             log("la copie " + std::to_string(r.net_id) + " a été retirée par le jeu : recréation");
+            game_.remove_marker(c.marker);
             c.handle = {};
             c.seated = false;
             c.frozen = false;
@@ -423,6 +432,7 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
             if (!vehicle)
                 game_.make_puppet_ped(found);
             game_.release_model(c.model);
+            c.marker = game_.add_marker(found);
             set_phase(c, Phase::Live);
             log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : ""));
         } else if (in_phase > kFindTimeout) {

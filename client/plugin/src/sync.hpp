@@ -56,6 +56,7 @@ private:
         int attempts = 0;   // essais de création (au plus kMaxAttempts)
         bool fresh = true;  // vient d'entrer dans sa phase
         NativeHandle handle{};
+        int32_t marker = 0; // point sur la carte (0 : aucun)
         Vec3 spawn_pos{};
         bool frozen = false;
         bool seated = false; // ped copie assis dans une copie de véhicule
@@ -74,6 +75,7 @@ private:
     void update_copies(double dt_s);
     void advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg);
     void set_phase(Copy& c, Phase p) const;
+    void drop(Copy& c) const; // retire la copie du jeu (point sur la carte compris)
     [[nodiscard]] bool spawn_in_progress() const;
     [[nodiscard]] bool handle_in_use(NativeHandle h) const;
     void log(const std::string& line);
