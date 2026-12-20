@@ -121,14 +121,15 @@ void Sync::log_status()
     status_logged_s_ = now_s_;
     nv_status st{};
     nv_get_status(client_, &st);
-    char line[200];
+    char line[260];
     std::snprintf(line, sizeof line,
-                  "état : %s, ping %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, recalages %u, "
-                  "erreurs réseau %llu, internes %llu",
-                  st.connected ? "connecté" : "non connecté", st.rtt_ms, st.owned, st.remotes, copies_.size(),
-                  st.stale, st.snaps, static_cast<unsigned long long>(st.io_errors),
+                  "état : %s, ping %.0f ms, délai %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, "
+                  "recalages %u, personnages téléportés %d, erreurs réseau %llu, internes %llu",
+                  st.connected ? "connecté" : "non connecté", st.rtt_ms, st.delay_ms, st.owned, st.remotes,
+                  copies_.size(), st.stale, st.snaps, ped_snaps_, static_cast<unsigned long long>(st.io_errors),
                   static_cast<unsigned long long>(st.internal_errors));
     log(line);
+    ped_snaps_ = 0;
 }
 
 // ---- événements du serveur ---------------------------------------------------
@@ -173,6 +174,7 @@ void Sync::handle_events()
             my_ped_model_ = 0;
             driving_ = false;
             world_applied_logged_ = false;
+            my_outfit_.clear(); // renvoyée dès que mon personnage est repartagé
             break;
         case NV_EV_PLAYER_JOINED:
             names_[e.client_id] = text;
@@ -220,8 +222,7 @@ void Sync::handle_events()
                 c.kind = it->second.kind;
                 c.handle = it->second.handle;
                 c.model = game_.model_of(c.handle);
-                c.marker_pos = game_.entity(c.handle).coords();
-                c.marker = game_.add_marker(c.marker_pos);
+                c.marker_pos = game_.entity(c.handle).coords(); // véhicule : pas de point sur la carte
                 c.phase = Phase::Live;
                 c.since_s = now_s_;
                 c.driver = it->second.puppet_driver;
@@ -355,6 +356,7 @@ void Sync::set_phase(Copy& c, Phase p) const
 void Sync::drop(Copy& c) const
 {
     drop_driver(c);
+    drop_outfit(c);
     game_.remove_marker(c.marker);
     game_.remove(c.handle);
 }
@@ -584,10 +586,17 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
                 game_.make_puppet_ped(found);
             game_.release_model(c.model);
             c.marker_pos = game_.entity(found).coords();
-            c.marker = game_.add_marker(c.marker_pos);
+            // Point sur la carte pour les joueurs seulement. Vu en jeu (20/12) :
+            // un point par voiture du trafic couvrait la carte de l'invité de
+            // dizaines de points roses qui cachaient celui du joueur.
+            if (!vehicle)
+                c.marker = game_.add_marker(c.marker_pos);
             set_phase(c, Phase::Live);
-            log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : "") +
-                (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
+            if (vehicle)
+                log("copie " + who + " créée (recherche flags=" + std::to_string(flags) + ")");
+            else
+                log("copie " + who + " créée" +
+                    (c.marker != 0 ? ", point sur la carte" : ", sans point sur la carte (refusé par le jeu)"));
         } else if (in_phase > kFindTimeout) {
             log("copie " + who + " : créée mais introuvable près du point demandé");
             set_phase(c, Phase::Failed);

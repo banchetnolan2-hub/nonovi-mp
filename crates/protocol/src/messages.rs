@@ -79,7 +79,14 @@ pub struct VehicleInfo {
     pub health: f32,
     /// Personnage : mort chez son propriétaire.
     pub dead: bool,
+    /// Personnage : vêtements portés, éléments d'une collection de tenue du
+    /// jeu (u64 : kit dans les 32 bits bas, variante dans les 32 bits hauts),
+    /// au plus `MAX_OUTFIT_ITEMS`. Vide : inconnus.
+    pub outfit: Vec<u64>,
 }
+
+/// Nombre maximal d'éléments de tenue transmis (une tenue complète en compte ~40).
+pub const MAX_OUTFIT_ITEMS: usize = 64;
 
 /// Mesures envoyées par un client pour le diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]

@@ -48,10 +48,19 @@ constexpr int kDriverMaxTries = 3;
 constexpr float kDriverFindRadius = 3.0f;
 
 // Marche des copies de joueurs.
-constexpr float kWalkSnap = 4.0f;       // au-delà : recalage direct
-constexpr float kIdleSpeed = 0.4f;      // m/s : en dessous, la copie s'arrête
-constexpr float kIdleSnap = 0.8f;       // arrêtée et trop loin : recalage
-constexpr double kWalkResend = 0.5;     // nouvelle consigne au moins toutes les 0,5 s
+// Marche des copies. Vu en jeu (20/12, Nolan) : mouvements saccadés. Avant,
+// la consigne de marche était relancée toutes les 0,5 s (chaque relance
+// redémarre l'animation), la copie à la traîne était téléportée dès 4 m et une
+// copie arrêtée à plus de 0,8 m de sa place l'était aussi. Maintenant : on ne
+// relance que si le but a vraiment bougé, la copie en retard accélère
+// (course, sprint) pour rattraper, et on ne téléporte qu'au-delà de 7 m.
+constexpr float kWalkSnap = 7.0f;       // au-delà : recalage direct
+constexpr float kIdleSpeed = 0.4f;      // m/s : en dessous, le joueur est arrêté
+constexpr float kIdleClose = 0.6f;      // arrêté : la copie à moins de 0,6 m ne bouge plus
+constexpr float kLead = 1.0f;           // s : on vise là où sera le joueur dans 1 s
+constexpr float kCatchUp = 1.5f;        // m/s de plus par mètre de retard (au-delà de 1 m)
+constexpr float kReaim = 1.0f;          // m : le but a bougé assez pour une nouvelle consigne
+constexpr double kWalkResend = 1.0;     // nouvelle consigne au moins toutes les 1 s
 constexpr double kWalkCheck = 1.5;      // contrôle : la consigne fait-elle avancer ?
 constexpr int kWalkMaxFailures = 3;
 
@@ -66,6 +75,7 @@ void Sync::update_play()
         return;
     update_world_sync();
     update_my_health();
+    update_my_outfit();
     update_proximity_ownership();
     update_drivers();
 }
@@ -188,6 +198,8 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
         c.last_hp = hp;
     }
 
+    update_copy_outfit(net_id, c, r);
+
     // Visible : rappelé toutes les 2 s (le jeu peut le recacher, et c'est peu coûteux).
     if (now_s_ - c.shown_s >= 2.0) {
         game_.show(c.handle);
@@ -198,6 +210,8 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
     const float d = dist(here, target);
     const float speed = flat_speed(cmd.vel);
     if (walk_disabled_ || d > kWalkSnap) {
+        if (!walk_disabled_)
+            ++ped_snaps_;
         game_.place_ped(c.handle, target, cmd.rot_deg.z);
         if (c.walk_blend != 0.0f) {
             game_.stop_tasks(c.handle);
@@ -206,25 +220,28 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
         c.walk_check_s = -1.0;
         return;
     }
-    if (speed < kIdleSpeed) {
+    const bool stopped = speed < kIdleSpeed;
+    if (stopped && d <= kIdleClose) {
         if (c.walk_blend != 0.0f) {
             game_.stop_tasks(c.handle);
             c.walk_blend = 0.0f;
         }
-        if (d > kIdleSnap)
-            game_.place_ped(c.handle, target, cmd.rot_deg.z);
-        else
-            game_.entity(c.handle).set_heading_rad(cmd.rot_deg.z * kDegToRad);
+        game_.entity(c.handle).set_heading_rad(cmd.rot_deg.z * kDegToRad);
         c.walk_check_s = -1.0;
         return;
     }
-    const float blend = speed < 2.5f ? 1.0f : speed < 5.5f ? 2.0f : 3.0f;
-    // Vise un peu devant : la copie suit le joueur au lieu de s'arrêter sur chaque point.
-    const Vec3 ahead{target.x + cmd.vel.x * 0.6f, target.y + cmd.vel.y * 0.6f, target.z};
-    if (blend != c.walk_blend || now_s_ - c.walk_sent_s >= kWalkResend) {
-        game_.go_to(c.handle, ahead, blend, 2000);
+    // En retard : on demande une allure plus rapide que celle du joueur.
+    const float want = speed + std::max(0.0f, d - 1.0f) * kCatchUp;
+    const float blend = want < 2.5f ? 1.0f : want < 5.5f ? 2.0f : 3.0f;
+    // Joueur en mouvement : on vise devant lui, pour suivre sans s'arrêter à
+    // chaque point ; arrêté : on rejoint sa place à pied au lieu de téléporter.
+    const Vec3 aim = stopped ? target
+                             : Vec3{target.x + cmd.vel.x * kLead, target.y + cmd.vel.y * kLead, target.z};
+    if (blend != c.walk_blend || dist(aim, c.walk_aim) > kReaim || now_s_ - c.walk_sent_s >= kWalkResend) {
+        game_.go_to(c.handle, aim, blend, 2000);
         c.walk_blend = blend;
         c.walk_sent_s = now_s_;
+        c.walk_aim = aim;
     }
 
     // Contrôle : si la consigne ne fait pas avancer la copie, la marche par
