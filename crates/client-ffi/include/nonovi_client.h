@@ -23,8 +23,9 @@ typedef struct nv_client nv_client;
 
 typedef struct nv_vec3 { float x, y, z; } nv_vec3;
 
-/* NV_KIND_AMBIENT : véhicule du trafic de l'hôte (seul l'hôte en crée). */
-enum { NV_KIND_PLAYER = 0, NV_KIND_VEHICLE = 1, NV_KIND_AMBIENT = 2 };
+/* NV_KIND_AMBIENT : véhicule du trafic de l'hôte, NV_KIND_AMBIENT_PED : passant
+ * de l'hôte (seul l'hôte en crée). */
+enum { NV_KIND_PLAYER = 0, NV_KIND_VEHICLE = 1, NV_KIND_AMBIENT = 2, NV_KIND_AMBIENT_PED = 3 };
 
 /* Commande à appliquer à une copie distante (voir nv_remote_command). */
 enum {
@@ -76,6 +77,7 @@ typedef struct nv_remote_info {
     uint32_t outfit_count; /* personnage : éléments de sa tenue (0 : inconnue), voir nv_remote_outfit */
     uint32_t passenger_of; /* personnage passager : id réseau du véhicule, 0 sinon */
     int32_t passenger_seat; /* et sa place (0 = premier passager) */
+    uint32_t weapon;        /* personnage : arme en main (hachage du jeu, 0 : mains nues) */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -132,6 +134,8 @@ void nv_set_health(nv_client *c, uint32_t local_ref, float health, int32_t dead)
 void nv_set_outfit(nv_client *c, uint32_t local_ref, const uint64_t *items, uint32_t n);
 /* Personnage possédé : passager du véhicule d'id réseau vehicle (0 : aucun), place seat (0 = premier passager). */
 void nv_set_passenger(nv_client *c, uint32_t local_ref, uint32_t vehicle, int32_t seat);
+/* Personnage possédé : arme en main (hachage du jeu, 0 : mains nues). Envoyé s'il change. */
+void nv_set_weapon(nv_client *c, uint32_t local_ref, uint32_t weapon);
 /* Tenue du personnage distant : copie au plus cap éléments dans out, renvoie leur nombre. */
 uint32_t nv_remote_outfit(nv_client *c, uint32_t net_id, uint64_t *out, uint32_t cap);
 /* Coup porté à la copie du personnage distant net_id (points de vie perdus chez nous). */

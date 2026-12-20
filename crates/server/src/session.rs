@@ -22,6 +22,8 @@ pub struct Config {
     pub orphan_timeout_us: u64,
     /// Nombre maximal de véhicules du trafic partagés par l'hôte.
     pub max_ambient: usize,
+    /// Passants de l'hôte partagés au plus.
+    pub max_ambient_peds: usize,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             max_entities_per_client: 32,
             orphan_timeout_us: 300_000_000,
             max_ambient: 48,
+            max_ambient_peds: 24,
         }
     }
 }
@@ -310,17 +313,21 @@ impl Server {
                 }
             }
             Message::SpawnRequest { local_ref, kind, model } => {
-                if kind == EntityKind::Ambient {
+                if kind.is_ambient() {
                     if self.host != Some(me) {
-                        return self.reject(from, "seul l'hôte partage le trafic".into(), now_us);
+                        return self.reject(from, "seul l'hôte partage le trafic et les passants".into(), now_us);
                     }
-                    let ambient = self.entities.values().filter(|e| e.kind == EntityKind::Ambient).count();
-                    if ambient >= self.cfg.max_ambient {
-                        return self.reject(from, format!("trop de véhicules du trafic ({ambient})"), now_us);
+                    let (max, what) = if kind == EntityKind::Ambient {
+                        (self.cfg.max_ambient, "véhicules du trafic")
+                    } else {
+                        (self.cfg.max_ambient_peds, "passants")
+                    };
+                    let n = self.entities.values().filter(|e| e.kind == kind).count();
+                    if n >= max {
+                        return self.reject(from, format!("trop de {what} ({n})"), now_us);
                     }
                 } else {
-                    let owned =
-                        self.entities.values().filter(|e| e.owner == Some(me) && e.kind != EntityKind::Ambient).count();
+                    let owned = self.entities.values().filter(|e| e.owner == Some(me) && !e.kind.is_ambient()).count();
                     if owned >= self.cfg.max_entities_per_client {
                         return self.reject(from, format!("trop d'entités ({owned})"), now_us);
                     }
@@ -498,7 +505,7 @@ impl Server {
             if e.owner == Some(id) {
                 if e.kind == EntityKind::Player {
                     despawned.push(net_id);
-                } else if e.kind == EntityKind::Ambient {
+                } else if e.kind.is_ambient() {
                     match new_host.flatten() {
                         Some(h) => {
                             e.owner = Some(h);

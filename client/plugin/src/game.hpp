@@ -49,6 +49,8 @@ public:
             create_vehicle_ = h;
         if (host.resolve_native_name("VISE::_CREATE_PED", &h) == VISE_OK)
             create_ped_ = h;
+        if (host.resolve_native_name("VISE::_GIVE_ITEM_TO_PED", &h) == VISE_OK)
+            give_item_ = h;
         if (host.resolve_native_name("VISE::_LOAD_OUTFIT_COLLECTION", &h) == VISE_OK)
             load_outfit_ = h;
         if (host.resolve_native_name("VISE::_GET_OUTFIT_COLLECTION_ITEM", &h) == VISE_OK)
@@ -336,6 +338,35 @@ public:
             (void)inv_.invoke_void(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, coll);
     }
 
+    // ---- arme en main -----------------------------------------------------------------
+    // Lecture : WEAPON::GET_CURRENT_PED_WEAPON (essayée en jeu, doc VISE
+    // outfits-and-peds-tasks §5). Don à un ped créé : VISE::_GIVE_ITEM_TO_PED
+    // (luau-cookbook « Giving a Ped an Item » ; l'arme arrive quelques images
+    // plus tard). En main : WEAPON::SET_CURRENT_PED_WEAPON (natives-verified).
+    static constexpr uint32_t kUnarmed = 0xA2719263u; // WEAPON_UNARMED (re-deep explosions-radio-weapons)
+    [[nodiscard]] bool can_give_weapons() const { return give_item_.has_value(); }
+    // Arme en main, 0 pour les mains nues ou si illisible.
+    [[nodiscard]] uint32_t weapon_in_hand(NativeHandle ped) const
+    {
+        const auto w = vise::game::Weapon(inv_).current_weapon(ped);
+        return (!w || *w == kUnarmed) ? 0u : *w;
+    }
+    [[nodiscard]] bool has_weapon(NativeHandle ped, uint32_t weapon) const
+    {
+        return vise::game::Weapon(inv_).ped_has(ped, weapon);
+    }
+    bool give_weapon(NativeHandle ped, uint32_t weapon) const
+    {
+        if (!give_item_ || !ped.valid() || weapon == 0)
+            return false;
+        const auto r = inv_.try_call<int32_t>(*give_item_, ped, weapon, int32_t{1});
+        return r && *r == 1;
+    }
+    void hold_weapon(NativeHandle ped, uint32_t weapon) const
+    {
+        (void)vise::game::Weapon(inv_).equip(ped, weapon == 0 ? kUnarmed : weapon);
+    }
+
     // ---- voyage vers un autre joueur (menu F2) ----------------------------------------
     // Chargement du décor autour du point d'arrivée avant d'y placer le joueur :
     // LOAD_SCENE_START_SPHERE puis IS_LOAD_SCENE_LOADED, arrêt par LOAD_SCENE_STOP
@@ -560,6 +591,7 @@ private:
     vise::game::NativeInvoker inv_;
     std::optional<uint64_t> create_vehicle_;
     std::optional<uint64_t> create_ped_;
+    std::optional<uint64_t> give_item_;    // VISE::_GIVE_ITEM_TO_PED
     std::optional<uint64_t> load_outfit_;  // VISE::_LOAD_OUTFIT_COLLECTION
     std::optional<uint64_t> outfit_item_;  // VISE::_GET_OUTFIT_COLLECTION_ITEM
 };

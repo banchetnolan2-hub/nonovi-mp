@@ -50,6 +50,10 @@ constexpr double kNearbyScanPeriod = 0.5;    // liste des entités autour de moi
 constexpr double kGeneratorsPeriod = 2.0;    // générateurs de voitures garées (invité)
 constexpr float kGeneratorsHalf = 1000.0f;
 constexpr int kMaxRemovalsPerScan = 6;       // retraits par liste (invité)
+constexpr float kPedAdoptRange = 50.0f;      // passants partagés jusqu'à cette distance de l'hôte
+constexpr float kPedRange = 70.0f;           // au-delà, un passant n'est plus partagé
+constexpr int kMaxPeds = 20;                 // le serveur en accepte 24
+constexpr int kNewPedsPerScan = 2;           // lecture de la tenue : ~50 natives par passant
 
 // Points de recherche autour de l'hôte (un par tick, à tour de rôle).
 // Lecture minimale du JSON produit par VISE (core/src/spawn_intercept.cpp) :
@@ -145,6 +149,50 @@ void Sync::share_ambient(NativeHandle veh, uint64_t model)
         owned_[ref] = Owned{NV_KIND_AMBIENT, veh, -1, 0}; // -1 : personne au volant, rien à annoncer
 }
 
+// Passants de l'hôte (demande de Nolan, 20/12 : « on ne voit pas les mêmes
+// PNJ »). Avant, l'invité retirait ses passants et n'en recevait aucun : il
+// voyait des rues vides. L'hôte partage maintenant les piétons à pied autour
+// de lui (liste GET_PED_NEARBY_PEDS, vérifiée en jeu, portée ~60 m) avec leur
+// tenue, et annonce leur mort ; son IA les fait marcher, l'invité affiche des
+// copies qui marchent comme celles des joueurs.
+void Sync::share_peds(Vec3 me)
+{
+    int peds = static_cast<int>(
+        std::count_if(owned_.begin(), owned_.end(), [](auto& o) { return o.second.kind == NV_KIND_AMBIENT_PED; }));
+    // Mort chez moi : annoncé, la copie tombe aussi.
+    for (const auto& [ref, o] : owned_)
+        if (o.kind == NV_KIND_AMBIENT_PED) {
+            const bool dead = game_.is_dead(o.handle);
+            nv_set_health(client_, ref, dead ? 0.0f : 1.0f, dead ? 1 : 0); // envoyé s'il change
+        }
+    int fresh = 0;
+    for (const NativeHandle p : game_.nearby_peds(my_ped_)) {
+        if (peds >= kMaxPeds || fresh >= kNewPedsPerScan)
+            break;
+        if (handle_in_use(p) || !game_.exists(p) || game_.is_player_ped(p) || game_.is_dead(p) ||
+            game_.vehicle_of(p).valid() || dist(game_.entity(p).coords(), me) > kPedAdoptRange)
+            continue;
+        const uint64_t model = game_.model_of(p);
+        if (model == 0)
+            continue;
+        const uint32_t ref = nv_spawn(client_, NV_KIND_AMBIENT_PED, model);
+        if (ref == 0)
+            continue;
+        owned_[ref] = Owned{NV_KIND_AMBIENT_PED, p, -1, 0}; // -1 : pas de conducteur à annoncer
+        if (game_.can_share_outfits()) {
+            const auto items = game_.read_outfit(p, 64);
+            if (!items.empty())
+                nv_set_outfit(client_, ref, items.data(), static_cast<uint32_t>(items.size()));
+        }
+        ++peds;
+        ++fresh;
+    }
+    if (peds > 0 && !peds_logged_) {
+        peds_logged_ = true;
+        log("je partage les passants autour de moi (" + std::to_string(peds) + " pour commencer)");
+    }
+}
+
 // Test en jeu (hôte) : écran noir au chargement, le plugin bloquait le jeu dès
 // qu'il devenait hôte, avant même la fin du chargement. Le travail sur le
 // trafic attend donc que le jeu soit chargé (écran visible, personnage partagé)
@@ -210,12 +258,14 @@ void Sync::update_traffic_host()
         for (const NativeHandle v : found)
             if (!handle_in_use(v) && dist(game_.entity(v).coords(), me) <= kAdoptRange)
                 share_ambient(v, game_.model_of(v));
+        share_peds(me);
     }
 
     // 3. Portée : le trafic trop loin de moi ou disparu n'est plus partagé.
     for (auto it = owned_.begin(); it != owned_.end();) {
-        if (it->second.kind == NV_KIND_AMBIENT &&
-            (!game_.exists(it->second.handle) || dist(game_.entity(it->second.handle).coords(), me) > kTrafficRange)) {
+        const float range = it->second.kind == NV_KIND_AMBIENT_PED ? kPedRange : kTrafficRange;
+        if (is_ambient_kind(it->second.kind) &&
+            (!game_.exists(it->second.handle) || dist(game_.entity(it->second.handle).coords(), me) > range)) {
             game_.remove(it->second.puppet_driver);
             nv_despawn(client_, it->first);
             it = owned_.erase(it);

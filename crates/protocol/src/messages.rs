@@ -29,12 +29,20 @@ pub enum EntityKind {
     /// Véhicule du trafic ambiant de l'hôte : seul l'hôte en crée, les
     /// invités coupent leur propre trafic et affichent celui-ci.
     Ambient,
+    /// Passant (PNJ à pied) du monde de l'hôte : comme `Ambient`, seul l'hôte
+    /// en crée ; son IA le fait marcher, les autres affichent une copie.
+    AmbientPed,
 }
 
 impl EntityKind {
     /// Véhicule de joueur ou du trafic.
     pub fn is_vehicle(self) -> bool {
         matches!(self, EntityKind::Vehicle | EntityKind::Ambient)
+    }
+    /// Monde de l'hôte (trafic ou passant) : créé par l'hôte seul, repris par
+    /// le nouvel hôte s'il part.
+    pub fn is_ambient(self) -> bool {
+        matches!(self, EntityKind::Ambient | EntityKind::AmbientPed)
     }
 }
 
@@ -87,6 +95,8 @@ pub struct VehicleInfo {
     /// réseau) et la place (0 = premier passager). Le conducteur, lui, est
     /// déjà dans `seats` du véhicule.
     pub passenger_of: Option<(NetId, u8)>,
+    /// Personnage : arme en main (hachage JOAAT 32 bits du jeu, 0 : mains nues).
+    pub weapon: u32,
 }
 
 /// Nombre maximal d'éléments de tenue transmis (une tenue complète en compte ~40).

@@ -76,6 +76,7 @@ void Sync::update_play()
     update_world_sync();
     update_my_health();
     update_my_outfit();
+    update_my_weapon();
     update_proximity_ownership();
     update_drivers();
 }
@@ -199,14 +200,52 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
     }
 
     update_copy_outfit(net_id, c, r);
+    update_copy_weapon(c, r);
 
     // Visible : rappelé toutes les 2 s (le jeu peut le recacher, et c'est peu coûteux).
     if (now_s_ - c.shown_s >= 2.0) {
         game_.show(c.handle);
         c.shown_s = now_s_;
     }
+    walk_copy(c, cmd, here, target);
+}
 
-    // Marche.
+// Copie d'un passant de l'hôte : sa tenue, visible, mort s'il est mort chez
+// l'hôte, sinon il marche comme les copies de joueurs.
+void Sync::update_ped_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd)
+{
+    if (r.dead) {
+        if (!c.dead) {
+            game_.set_health(c.handle, 0);
+            c.dead = true;
+        }
+        return;
+    }
+    if (c.dead || game_.is_dead(c.handle)) {
+        // Revenu à la vie chez l'hôte, ou tué chez moi seulement : recréé debout.
+        drop(c);
+        const Copy fresh{};
+        const int32_t kind = c.kind;
+        const uint64_t model = c.model;
+        const int32_t owner = c.owner;
+        c = fresh;
+        c.kind = kind;
+        c.model = model;
+        c.owner = owner;
+        c.since_s = now_s_;
+        return;
+    }
+    update_copy_outfit(net_id, c, r);
+    if (now_s_ - c.shown_s >= 2.0) {
+        game_.show(c.handle);
+        c.shown_s = now_s_;
+    }
+    walk_copy(c, cmd, game_.entity(c.handle).coords(), vec(cmd.pos));
+}
+
+// Marche d'une copie de personnage vers la position reçue.
+void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
+{
     const float d = dist(here, target);
     const float speed = flat_speed(cmd.vel);
     if (walk_disabled_ || d > kWalkSnap) {

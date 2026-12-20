@@ -389,6 +389,51 @@ fn outfit_and_passenger_seat_reach_others() {
     assert_eq!(sim.clients[1].1.remotes[&ped_net].info.passenger_of, None, "descendu");
 }
 
+/// Passants de l'hôte et armes : seul l'hôte partage ses passants (24 au
+/// plus), ils passent au nouvel hôte s'il part ; l'arme en main du joueur
+/// arrive chez l'autre.
+#[test]
+fn host_pedestrians_and_weapon_in_hand() {
+    let mut sim = Sim::new(Link { latency_us: 30_000, jitter_us: 8_000, loss: 0.05 }, 31);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let bob_id = sim.clients[1].1.id;
+
+    // Alice (hôte) partage 30 passants : le serveur en garde 24.
+    let peds: Vec<u32> = (0..30).map(|i| sim.clients[0].1.spawn(EntityKind::AmbientPed, 100 + i)).collect();
+    // Bob n'est pas l'hôte : refusé.
+    sim.clients[1].1.spawn(EntityKind::AmbientPed, 7);
+    let me = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    sim.clients[0].1.set_info(me, |i| i.weapon = 0x1B06D571);
+    sim.run(1_500_000, &mut |i, c, t| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            for &p in &peds {
+                c.set_owned_state(p, pos, rot, vel);
+            }
+            c.set_owned_state(me, pos, rot, vel);
+        }
+    });
+    let bob = &sim.clients[1].1;
+    let seen = bob.remotes.values().filter(|r| r.kind == EntityKind::AmbientPed).count();
+    assert_eq!(seen, 24, "Bob voit les passants d'Alice, 24 au plus");
+    assert!(bob.events.iter().any(|e| matches!(e, Event::Rejected(w) if w.contains("passants"))));
+    let me_net = sim.clients[0].1.net_id(me).unwrap();
+    assert_eq!(bob.remotes[&me_net].info.weapon, 0x1B06D571, "Bob voit l'arme d'Alice");
+
+    // Alice part : Bob devient hôte et reprend les passants.
+    let (alice_addr, mut alice) = sim.clients.remove(0);
+    let bye = alice.disconnect();
+    sim.send(alice_addr, SERVER.parse().unwrap(), bye);
+    sim.run(25_000_000, &mut |_, _, _| {});
+    let bob = &sim.clients[0].1;
+    assert_eq!(bob.host, bob_id);
+    let mine = bob.owned.values().filter_map(|n| *n).filter(|n| !bob.remotes.contains_key(n)).count();
+    assert!(mine >= 24, "Bob possède les passants repris ({mine})");
+}
+
 /// Monde de l'hôte : seul l'hôte partage son trafic, et s'il part, le plus
 /// ancien des joueurs restants devient hôte et reprend ses véhicules du trafic.
 #[test]

@@ -74,6 +74,11 @@ void Sync::drop_outfit(Copy& c) const
 void Sync::update_copy_outfit(uint32_t net_id, Copy& c, const nv_remote_info& r)
 {
     const std::string who = "joueur n°" + std::to_string(r.owner);
+    // Passants de l'hôte : des dizaines, on ne note rien pour eux dans le journal.
+    const auto log = [this, &c](const std::string& line) {
+        if (c.kind == NV_KIND_PLAYER)
+            this->log(line);
+    };
 
     // Chargement en cours : on attend qu'il soit prêt, puis on habille.
     if (c.outfit_coll != -1) {
