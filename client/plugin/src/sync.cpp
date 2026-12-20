@@ -506,6 +506,7 @@ HudSnapshot Sync::snapshot() const
     s.role = role_ == Role::Host ? 1 : role_ == Role::Guest ? 2 : 0;
     s.traffic = traffic_count();
     s.spawn_events = spawn_events_;
+    s.removed = guest_removed_;
     s.recent = recent_;
     return s;
 }

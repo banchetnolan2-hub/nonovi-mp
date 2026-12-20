@@ -221,8 +221,8 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
                       s.traffic, s.spawn_events);
         lines.emplace_back(buf, 0);
     } else if (s.role == 2) {
-        std::snprintf(buf, sizeof buf, "monde : celui de l'hôte (n°%d), %d voitures de son trafic", st.host_id,
-                      s.traffic);
+        std::snprintf(buf, sizeof buf, "monde : celui de l'hôte (n°%d), %d voitures de son trafic, %d de mon jeu retirées",
+                      st.host_id, s.traffic, s.removed);
         lines.emplace_back(buf, 0);
     }
     std::snprintf(buf, sizeof buf, "entités : %u à moi%s, %u des autres (%d en jeu, %d en création, %d échouées)",

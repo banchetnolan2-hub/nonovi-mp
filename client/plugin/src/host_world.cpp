@@ -6,8 +6,10 @@
 //  - Hôte : le plugin repère les véhicules que son jeu crée autour de lui et les
 //    partage (type « trafic »). Il fait autorité sur leur physique, comme pour
 //    son propre véhicule ; l'IA de son jeu les conduit.
-//  - Invité : son jeu ne crée plus de trafic (densité 0 à chaque image, et le
-//    trafic présent est retiré à l'arrivée). Il affiche à la place des copies des
+//  - Invité : son jeu ne crée plus de trafic ni de passants (densité 0 à chaque
+//    image). Ce qui existait déjà (voitures garées, passants, trafic restant) est
+//    retiré : un retrait global toutes les 2 s, plus un balayage autour de lui
+//    qui supprime une voiture et un piéton du jeu par tick. Il affiche à la place des copies des
 //    véhicules de l'hôte, pilotées comme les autres copies.
 //  - Si l'hôte part, le serveur désigne le plus ancien des joueurs restants, qui
 //    reçoit la propriété de ce trafic (événement « propriété gagnée » déjà géré).
@@ -38,6 +40,8 @@ constexpr double kCandidateMaxAge = 3.0;
 constexpr float kCandidateRadius = 6.0f;
 constexpr int32_t kFindFlags = 70;           // valeur qui a fonctionné en jeu pour les copies
 constexpr float kProbeRadius = 25.0f;
+constexpr double kGuestClearPeriod = 2.0;    // retrait global du trafic chez l'invité (s)
+constexpr float kSweepRange = 90.0f;         // l'invité nettoie jusqu'à cette distance
 
 // Points de recherche autour de l'hôte (un par tick, à tour de rôle).
 constexpr std::array<std::array<float, 2>, 9> kProbe{{
@@ -180,6 +184,74 @@ void Sync::update_traffic_guest()
 {
     candidates_.clear();
     game_.suppress_traffic_this_frame();
+    game_.suppress_peds_this_frame();
+
+    // Le jeu remet parfois du trafic malgré la densité 0 : retrait global régulier.
+    // Mes copies sont des entités de mission : il ne les touche pas.
+    if (now_s_ - guest_clear_s_ >= kGuestClearPeriod) {
+        guest_clear_s_ = now_s_;
+        game_.clear_traffic();
+    }
+
+    // Balayage autour de moi : voitures garées et piétons déjà présents.
+    if (!my_ped_.valid())
+        return;
+    const Vec3 me = game_.entity(my_ped_).coords();
+    const auto& p = kProbe[probe_index_++ % kProbe.size()];
+    const Vec3 at{me.x + p[0], me.y + p[1], me.z};
+
+    const NativeHandle v = game_.closest_vehicle(at, kProbeRadius, 0, kFindFlags);
+    if (v.valid() && dist(game_.entity(v).coords(), me) <= kSweepRange && remove_world_vehicle(v))
+        ++guest_removed_;
+    const NativeHandle ped = game_.closest_ped(at, kProbeRadius);
+    if (ped.valid() && dist(game_.entity(ped).coords(), me) <= kSweepRange && remove_world_ped(ped))
+        ++guest_removed_;
+
+    // Journal : la première fois, puis toutes les 50 entités.
+    if (guest_removed_ > 0 && (guest_removed_logged_ == 0 || guest_removed_ - guest_removed_logged_ >= 50)) {
+        guest_removed_logged_ = guest_removed_;
+        char line[128];
+        std::snprintf(line, sizeof line, "monde de l'hôte : %d voitures et piétons de mon jeu retirés", guest_removed_);
+        log(line);
+    }
+}
+
+// Retire un piéton créé par le jeu. Jamais : un joueur, une de mes copies, une
+// entité de mission (d'une mission du jeu ou d'un autre script), un ped de
+// scénario (vendeurs : les magasins en ont besoin).
+bool Sync::remove_world_ped(NativeHandle ped)
+{
+    if (handle_in_use(ped) || game_.is_player_ped(ped) || game_.is_mission_entity(ped) || game_.uses_scenario(ped))
+        return false;
+    if (game_.vehicle_of(ped).valid())
+        return false; // dans une voiture : retiré avec elle
+    game_.remove(ped);
+    return true;
+}
+
+// Retire une voiture créée par le jeu, garée ou roulante. La doc VISE indique
+// qu'il faut d'abord retirer ses occupants (sinon le jeu plante) ; si l'un
+// d'eux est un joueur ou ne peut pas être retiré, on laisse la voiture.
+bool Sync::remove_world_vehicle(NativeHandle veh)
+{
+    if (handle_in_use(veh) || game_.is_mission_entity(veh))
+        return false;
+    const int32_t seats = std::clamp(game_.passenger_seats(veh), 0, 15);
+    std::array<NativeHandle, 17> riders{};
+    size_t n = 0;
+    for (int32_t seat = -1; seat < seats; ++seat) {
+        const NativeHandle o = game_.ped_in_seat(veh, seat);
+        if (!o.valid())
+            continue;
+        if (handle_in_use(o) || game_.is_player_ped(o) || game_.is_mission_entity(o))
+            return false;
+        riders[n++] = o;
+    }
+    for (size_t i = 0; i < n; ++i)
+        game_.remove(riders[i]);
+    NativeHandle v = veh;
+    game_.remove(v);
+    return true;
 }
 
 } // namespace nonovi

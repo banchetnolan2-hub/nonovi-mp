@@ -225,8 +225,38 @@ public:
         (void)p.set_parked_vehicle_density_this_frame(0.0f);
         (void)p.set_vehicle_density_on_roads_this_frame(0.0f);
     }
+    // Piétons : plus de nouveaux passants (densité 0 à chaque image). Les peds
+    // de « scénario » (vendeurs, employés) ne sont pas coupés : la doc VISE
+    // indique que des magasins en ont besoin.
+    void suppress_peds_this_frame() const
+    {
+        const vise::game::Population p(inv_);
+        (void)p.set_ped_density_this_frame(0.0f);
+        (void)p.set_wandering_ped_density_this_frame(0.0f);
+    }
     // Retire d'un coup le trafic déjà présent (VEHICLE::_CLEAR_AMBIENT_VEHICLE_POPULATION).
     void clear_traffic() const { (void)vise::game::Population(inv_).clear_ambient_vehicle_population(); }
+
+    // ---- nettoyage du monde de l'invité -------------------------------------------
+    // Ces tests suivent la liste de contrôle de la doc VISE
+    // (docs/re-deep/entity-lifecycle-1.0.2.1.md, section 3) avant de retirer une
+    // entité que notre script n'a pas créée.
+    [[nodiscard]] bool is_mission_entity(NativeHandle h) const
+    {
+        return inv_.call<bool>(vise::natives::ENTITY::IS_ENTITY_A_MISSION_ENTITY, h);
+    }
+    [[nodiscard]] bool is_player_ped(NativeHandle ped) const
+    {
+        return inv_.call<bool>(vise::natives::PED::IS_PED_A_PLAYER, ped);
+    }
+    [[nodiscard]] bool uses_scenario(NativeHandle ped) const
+    {
+        return inv_.call<bool>(vise::natives::PED::IS_PED_USING_ANY_SCENARIO, ped);
+    }
+    [[nodiscard]] int32_t passenger_seats(NativeHandle veh) const
+    {
+        return inv_.call<int32_t>(vise::natives::VEHICLE::GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS, veh);
+    }
 
     // ---- divers ------------------------------------------------------------------
     [[nodiscard]] uint64_t model_of(NativeHandle h) const { return entity(h).model_hash(); }

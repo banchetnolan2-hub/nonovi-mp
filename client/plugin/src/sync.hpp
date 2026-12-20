@@ -32,6 +32,7 @@ struct HudSnapshot {
     int role = 0;        // 0 : inconnu, 1 : hôte, 2 : invité
     int traffic = 0;     // véhicules du trafic partagés (hôte) ou reçus (invité)
     int spawn_events = 0; // créations de véhicules signalées par VISE (hôte)
+    int removed = 0;      // voitures et piétons du jeu retirés (invité)
     std::vector<std::string> recent; // derniers messages du journal
 };
 
@@ -88,6 +89,8 @@ private:
     void update_role();
     void update_traffic_host();
     void update_traffic_guest();
+    bool remove_world_vehicle(NativeHandle veh);
+    bool remove_world_ped(NativeHandle ped);
     void share_ambient(NativeHandle veh, uint64_t model);
     [[nodiscard]] int traffic_count() const;
 
@@ -123,6 +126,9 @@ private:
     int spawn_events_ = 0;
     size_t probe_index_ = 0;
     bool probe_logged_ = false;
+    double guest_clear_s_ = 0.0;  // dernier retrait global du trafic (invité)
+    int guest_removed_ = 0;       // entités du jeu retirées chez l'invité
+    int guest_removed_logged_ = 0;
 };
 
 } // namespace nonovi

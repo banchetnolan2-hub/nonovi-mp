@@ -52,8 +52,11 @@ joueurs restants le remplace. Le cadre de diagnostic affiche le rôle.
   dans un rayon de 120 m, et les partage (au plus 40). Au-delà de 150 m, ou
   si le jeu les retire, elles ne sont plus partagées. L'IA de son jeu les
   conduit ; il fait autorité sur leur physique.
-- **Invité** : son jeu ne crée plus de trafic (densité 0 à chaque image) et le
-  trafic présent est retiré à l'arrivée. Il voit à la place les voitures de
+- **Invité** : son jeu ne crée plus de trafic ni de passants (densité 0 à
+  chaque image). Ce qui existait déjà est retiré : le trafic toutes les 2 s, et
+  un balayage autour de lui (90 m) supprime les voitures garées et les piétons
+  du jeu. Jamais retirés : les joueurs, les copies, les entités de mission, les
+  peds de scénario (vendeurs) et toute voiture où se trouve un joueur. Il voit à la place les voitures de
   l'hôte, et peut en prendre le volant (le serveur lui en donne la propriété).
 - **Départ de l'hôte** : le nouvel hôte reçoit la propriété de ce trafic, que
   son jeu simule désormais (sans conducteur IA), et son propre trafic revient.
@@ -61,7 +64,8 @@ joueurs restants le remplace. Le cadre de diagnostic affiche le rôle.
 Limites : les voitures du trafic n'ont pas de conducteur chez l'invité ; les
 invités ne voient de trafic que près de l'hôte (ce que son jeu a chargé) ; les
 copies se créent une par une (environ 0,5 s chacune) ; l'heure et la météo ne
-sont pas encore celles de l'hôte ; les piétons restent propres à chaque jeu.
+sont pas encore celles de l'hôte ; les piétons de l'hôte ne sont pas encore
+partagés (l'invité n'en a donc plus, sauf vendeurs et employés).
 
 ### Tester le monde de l'hôte seul
 
