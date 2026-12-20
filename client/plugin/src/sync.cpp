@@ -44,7 +44,14 @@ std::string hex(uint64_t x)
     return buf;
 }
 
-const char* kind_name(int32_t kind) { return kind == NV_KIND_VEHICLE ? "véhicule" : "joueur"; }
+const char* kind_name(int32_t kind)
+{
+    switch (kind) {
+    case NV_KIND_VEHICLE: return "véhicule";
+    case NV_KIND_AMBIENT: return "trafic";
+    default: return "joueur";
+    }
+}
 
 } // namespace
 
@@ -67,6 +74,11 @@ void Sync::tick(double dt_s)
     if (!game_.ready())
         return;
     update_mine(dt_s);
+    update_role();
+    if (role_ == Role::Host)
+        update_traffic_host();
+    else if (role_ == Role::Guest)
+        update_traffic_guest();
     update_copies(dt_s);
 }
 
@@ -132,6 +144,10 @@ void Sync::handle_events()
                 owned_.erase(it);
                 log("le véhicule " + std::to_string(e.net_id) + " est maintenant piloté par un autre joueur");
             }
+            break;
+        case NV_EV_HOST_CHANGED:
+            if (e.client_id >= 0)
+                log("hôte de la partie : joueur n°" + std::to_string(e.client_id));
             break;
         case NV_EV_REJECTED:
             log("refusé par le serveur : " + text);
@@ -206,14 +222,16 @@ void Sync::update_mine(double dt_s)
         Owned& o = it->second;
         if (!game_.exists(o.handle)) {
             nv_despawn(client_, ref);
-            log("mon véhicule " + std::to_string(ref) + " n'existe plus dans le jeu : retiré");
+            if (o.kind != NV_KIND_AMBIENT) // le trafic disparaît souvent : pas de message
+                log("mon véhicule " + std::to_string(ref) + " n'existe plus dans le jeu : retiré");
             it = owned_.erase(it);
             continue;
         }
         const bool driving_this = driving_ && o.handle == veh;
         const auto k = game_.read(o.handle);
         o.unused_s = driving_this ? 0 : o.unused_s + dt_s;
-        if (o.unused_s > kUnusedShareTime && dist(k.pos, me.pos) > kUnusedShareDistance) {
+        // Le trafic de l'hôte a sa propre règle de portée (host_world.cpp).
+        if (o.kind != NV_KIND_AMBIENT && o.unused_s > kUnusedShareTime && dist(k.pos, me.pos) > kUnusedShareDistance) {
             nv_despawn(client_, ref);
             log("mon véhicule " + std::to_string(ref) + " est loin et inutilisé : plus partagé");
             it = owned_.erase(it);
@@ -279,7 +297,7 @@ void Sync::update_copies(double)
         if (r.net_id == 0)
             continue;
         alive.insert(r.net_id);
-        if (r.kind == NV_KIND_VEHICLE && r.driver >= 0)
+        if (r.kind != NV_KIND_PLAYER && r.driver >= 0)
             vehicle_driven_by[r.driver] = r.net_id;
     }
 
@@ -383,7 +401,7 @@ void Sync::update_copies(double)
 // chargement du modèle).
 void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
 {
-    const bool vehicle = c.kind == NV_KIND_VEHICLE;
+    const bool vehicle = c.kind != NV_KIND_PLAYER;
     const double in_phase = now_s_ - c.since_s;
     const std::string who = std::string(kind_name(c.kind)) + " " + std::to_string(net_id);
 
@@ -485,6 +503,9 @@ HudSnapshot Sync::snapshot() const
             ++s.copies_pending;
     }
     s.driving = driving_;
+    s.role = role_ == Role::Host ? 1 : role_ == Role::Guest ? 2 : 0;
+    s.traffic = traffic_count();
+    s.spawn_events = spawn_events_;
     s.recent = recent_;
     return s;
 }

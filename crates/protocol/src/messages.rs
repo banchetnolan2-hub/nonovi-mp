@@ -26,6 +26,16 @@ pub enum EntityKind {
     /// Le personnage d'un joueur.
     Player,
     Vehicle,
+    /// Véhicule du trafic ambiant de l'hôte : seul l'hôte en crée, les
+    /// invités coupent leur propre trafic et affichent celui-ci.
+    Ambient,
+}
+
+impl EntityKind {
+    /// Véhicule de joueur ou du trafic.
+    pub fn is_vehicle(self) -> bool {
+        matches!(self, EntityKind::Vehicle | EntityKind::Ambient)
+    }
 }
 
 /// Raison d'un refus de connexion.
@@ -170,5 +180,10 @@ pub enum Message {
     /// Erreur signalée au client (fiable), pour le diagnostic.
     Rejected {
         what: String,
+    },
+    /// Joueur dont le monde fait référence (trafic, plus tard heure et météo).
+    /// Envoyé à la connexion et à chaque changement (fiable).
+    HostChanged {
+        host: Option<ClientId>,
     },
 }

@@ -23,7 +23,8 @@ typedef struct nv_client nv_client;
 
 typedef struct nv_vec3 { float x, y, z; } nv_vec3;
 
-enum { NV_KIND_PLAYER = 0, NV_KIND_VEHICLE = 1 };
+/* NV_KIND_AMBIENT : véhicule du trafic de l'hôte (seul l'hôte en crée). */
+enum { NV_KIND_PLAYER = 0, NV_KIND_VEHICLE = 1, NV_KIND_AMBIENT = 2 };
 
 /* Commande à appliquer à une copie distante (voir nv_remote_command). */
 enum {
@@ -43,7 +44,8 @@ enum {
     NV_EV_OWNER_CHANGED = 7,     /* net_id, client_id (-1 : orpheline) */
     NV_EV_OWNERSHIP_GAINED = 8,  /* net_id, local_ref : la copie devient la nôtre */
     NV_EV_OWNERSHIP_LOST = 9,    /* net_id, local_ref : la nôtre devient une copie */
-    NV_EV_REJECTED = 10          /* text = ce que le serveur a refusé */
+    NV_EV_REJECTED = 10,         /* text = ce que le serveur a refusé */
+    NV_EV_HOST_CHANGED = 11      /* client_id = nouvel hôte, -1 si personne */
 };
 
 typedef struct nv_event {
@@ -72,6 +74,7 @@ typedef struct nv_command {
 typedef struct nv_status {
     int32_t connected;
     int32_t client_id; /* -1 avant la connexion */
+    int32_t host_id;   /* hôte de la session, -1 si inconnu */
     float rtt_ms;
     float delay_ms;   /* délai d'interpolation */
     float jitter_ms;

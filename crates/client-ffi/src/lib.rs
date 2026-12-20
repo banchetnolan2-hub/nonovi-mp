@@ -44,6 +44,7 @@ impl NvVec3 {
 
 pub const NV_KIND_PLAYER: i32 = 0;
 pub const NV_KIND_VEHICLE: i32 = 1;
+pub const NV_KIND_AMBIENT: i32 = 2;
 pub const NV_CMD_NONE: i32 = 0;
 pub const NV_CMD_STEER: i32 = 1;
 pub const NV_CMD_SNAP: i32 = 2;
@@ -91,6 +92,7 @@ pub struct NvCommand {
 pub struct NvStatus {
     pub connected: i32,
     pub client_id: i32,
+    pub host_id: i32,
     pub rtt_ms: f32,
     pub delay_ms: f32,
     pub jitter_ms: f32,
@@ -136,6 +138,14 @@ unsafe fn client<'a>(c: *mut NvClient) -> Option<&'a mut NvClient> {
     unsafe { c.as_mut() }
 }
 
+fn kind_to_c(k: EntityKind) -> i32 {
+    match k {
+        EntityKind::Player => NV_KIND_PLAYER,
+        EntityKind::Vehicle => NV_KIND_VEHICLE,
+        EntityKind::Ambient => NV_KIND_AMBIENT,
+    }
+}
+
 fn opt_id(id: Option<u16>) -> i32 {
     id.map_or(-1, i32::from)
 }
@@ -159,6 +169,7 @@ impl NvClient {
                 Event::OwnershipGained { net_id, local_ref } => NvEvent::new(8, net_id, local_ref, -1, ""),
                 Event::OwnershipLost { net_id, local_ref } => NvEvent::new(9, net_id, local_ref, -1, ""),
                 Event::Rejected(what) => NvEvent::new(10, 0, 0, -1, &what),
+                Event::HostChanged(host) => NvEvent::new(11, 0, 0, opt_id(host), ""),
             };
             self.events.push_back(ev);
         }
@@ -221,7 +232,11 @@ pub unsafe extern "C" fn nv_poll_event(c: *mut NvClient, out: *mut NvEvent) -> i
 pub unsafe extern "C" fn nv_spawn(c: *mut NvClient, kind: i32, model: u64) -> u32 {
     guard(0, || {
         let Some(c) = (unsafe { client(c) }) else { return 0 };
-        let kind = if kind == NV_KIND_VEHICLE { EntityKind::Vehicle } else { EntityKind::Player };
+        let kind = match kind {
+            NV_KIND_VEHICLE => EntityKind::Vehicle,
+            NV_KIND_AMBIENT => EntityKind::Ambient,
+            _ => EntityKind::Player,
+        };
         c.udp.client.spawn(kind, model)
     })
 }
@@ -283,7 +298,7 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
         let Some((&net_id, r)) = c.udp.client.remotes.iter().nth(index as usize) else { return 0 };
         *out = NvRemoteInfo {
             net_id,
-            kind: if r.kind == EntityKind::Vehicle { NV_KIND_VEHICLE } else { NV_KIND_PLAYER },
+            kind: kind_to_c(r.kind),
             model: r.model,
             owner: opt_id(r.owner),
             driver: opt_id(r.info.seats.first().copied().flatten()),
@@ -352,6 +367,7 @@ pub unsafe extern "C" fn nv_get_status(c: *mut NvClient, out: *mut NvStatus) {
         *out = NvStatus {
             connected: i32::from(cl.is_connected()),
             client_id: opt_id(cl.id),
+            host_id: opt_id(cl.host),
             rtt_ms: cl.clock.last_rtt_us().unwrap_or(0) as f32 / 1000.0,
             delay_ms: cl.jitter.delay_us() as f32 / 1000.0,
             jitter_ms: cl.jitter.jitter_us() as f32 / 1000.0,

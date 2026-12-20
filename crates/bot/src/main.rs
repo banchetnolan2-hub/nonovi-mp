@@ -55,6 +55,11 @@ struct Args {
     /// les suivants sont 8 m plus loin chacun.
     #[arg(long, default_value_t = 20.0)]
     radius: f32,
+    /// Avec --follow : si un bot est l'hôte (lancé avant le jeu), il partage aussi
+    /// ce nombre de voitures du « trafic », qui tournent plus loin. Sert à tester
+    /// le monde de l'hôte côté invité.
+    #[arg(long, default_value_t = 0)]
+    traffic: usize,
     /// Les personnages marchent à côté au lieu de conduire.
     #[arg(long)]
     walk: bool,
@@ -79,6 +84,8 @@ struct Bot {
     vehicle: Option<u32>,
     player: Option<u32>,
     driver_sent: bool,
+    /// Voitures du trafic partagées par ce bot s'il est l'hôte.
+    traffic: Vec<(u32, Circle)>,
     /// Datagrammes retenus pour simuler la latence : (heure de livraison, entrant ?, octets).
     delayed: VecDeque<(Instant, bool, Vec<u8>)>,
 }
@@ -102,6 +109,7 @@ fn main() -> std::io::Result<()> {
             vehicle: None,
             player: None,
             driver_sent: false,
+            traffic: Vec::new(),
             delayed: VecDeque::new(),
         });
     }
@@ -154,6 +162,20 @@ fn main() -> std::io::Result<()> {
                 };
                 b.player = Some(b.client.spawn(EntityKind::Player, ped));
                 b.vehicle = Some(b.client.spawn(EntityKind::Vehicle, veh));
+                if args.follow && b.client.is_host() {
+                    let c = b.circle.center;
+                    for k in 0..args.traffic {
+                        let circle = Circle { center: c, radius: 45.0 + 12.0 * k as f32, speed: 12.0 };
+                        b.traffic.push((b.client.spawn(EntityKind::Ambient, veh), circle));
+                    }
+                    if args.traffic > 0 {
+                        tracing::info!("{} est l'hôte : {} voitures du trafic partagées", b.client.name, args.traffic);
+                    }
+                }
+            }
+            for (r, circle) in &b.traffic {
+                let (pos, rot, vel) = circle.at(t);
+                b.client.set_owned_state(*r, pos, rot, vel);
             }
             if let (Some(v), Some(p)) = (b.vehicle, b.player) {
                 let (pos, rot, vel) = b.circle.at(t);

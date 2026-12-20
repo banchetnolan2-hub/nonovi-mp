@@ -23,7 +23,7 @@ pub use messages::*;
 pub use reliable::{ReliableReceiver, ReliableSender, RESEND_AFTER_US};
 
 /// Version du protocole. Un client d'une autre version est refusé.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Port UDP par défaut du serveur.
 pub const DEFAULT_PORT: u16 = 7878;

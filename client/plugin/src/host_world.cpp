@@ -1,0 +1,185 @@
+// Monde de l'hôte : le trafic d'un seul joueur (l'hôte) est celui de tous.
+//
+// Problème réglé : chaque jeu avait son propre trafic. Un invité qui conduisait
+// renversait chez l'hôte des voitures qu'il ne voyait pas, et inversement.
+//
+//  - Hôte : le plugin repère les véhicules que son jeu crée autour de lui et les
+//    partage (type « trafic »). Il fait autorité sur leur physique, comme pour
+//    son propre véhicule ; l'IA de son jeu les conduit.
+//  - Invité : son jeu ne crée plus de trafic (densité 0 à chaque image, et le
+//    trafic présent est retiré à l'arrivée). Il affiche à la place des copies des
+//    véhicules de l'hôte, pilotées comme les autres copies.
+//  - Si l'hôte part, le serveur désigne le plus ancien des joueurs restants, qui
+//    reçoit la propriété de ce trafic (événement « propriété gagnée » déjà géré).
+//
+// Repérage du trafic chez l'hôte : VISE signale chaque création de véhicule par
+// le jeu (événement « vise:vehicle_spawn », avec modèle et position, sans
+// l'entité). On retrouve l'entité comme pour les copies : GET_CLOSEST_VEHICLE
+// avec ce modèle, près de cette position (méthode vérifiée en jeu). En
+// complément, une recherche sans modèle autour de l'hôte est essayée ; on ne sait
+// pas encore si ce jeu l'accepte, le journal le dira.
+#include "sync.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+
+namespace nonovi {
+
+namespace {
+
+constexpr float kTrafficRange = 150.0f;      // au-delà, un véhicule du trafic n'est plus partagé
+constexpr float kAdoptRange = 120.0f;        // et n'est pas adopté au-delà de cette distance
+constexpr int kMaxTraffic = 40;              // le serveur en accepte 48
+constexpr double kCandidateMinAge = 0.1;     // le véhicule apparaît un tick ou deux après l'événement
+constexpr double kCandidateMaxAge = 3.0;
+constexpr float kCandidateRadius = 6.0f;
+constexpr int32_t kFindFlags = 70;           // valeur qui a fonctionné en jeu pour les copies
+constexpr float kProbeRadius = 25.0f;
+
+// Points de recherche autour de l'hôte (un par tick, à tour de rôle).
+constexpr std::array<std::array<float, 2>, 9> kProbe{{
+    {0, 0}, {40, 0}, {-40, 0}, {0, 40}, {0, -40}, {80, 0}, {-80, 0}, {0, 80}, {0, -80},
+}};
+
+// Lecture minimale du JSON produit par VISE (core/src/spawn_intercept.cpp) :
+// {"kind":"vehicle","source":"game_hook","action":"allow","model":"0x…",…,"x":1.0,"y":2.0,"z":3.0,…}
+std::string_view json_string(std::string_view j, std::string_view key)
+{
+    const std::string pat = "\"" + std::string(key) + "\":\"";
+    const auto at = j.find(pat);
+    if (at == std::string_view::npos)
+        return {};
+    const auto start = at + pat.size();
+    const auto end = j.find('"', start);
+    return end == std::string_view::npos ? std::string_view{} : j.substr(start, end - start);
+}
+
+bool json_number(std::string_view j, std::string_view key, float& out)
+{
+    const std::string pat = "\"" + std::string(key) + "\":";
+    const auto at = j.find(pat);
+    if (at == std::string_view::npos)
+        return false;
+    const std::string rest(j.substr(at + pat.size(), 32));
+    char* end = nullptr;
+    out = std::strtof(rest.c_str(), &end);
+    return end != rest.c_str() && std::isfinite(out);
+}
+
+} // namespace
+
+void Sync::on_vehicle_spawn_event(std::string_view j)
+{
+    ++spawn_events_;
+    if (role_ != Role::Host)
+        return;
+    // Nos propres copies passent aussi par là (source « vise_native ») : à ignorer.
+    if (json_string(j, "source") == "vise_native" || json_string(j, "action") == "block")
+        return;
+    const std::string model_text(json_string(j, "model"));
+    Candidate c;
+    c.model = std::strtoull(model_text.c_str(), nullptr, 16);
+    if (c.model == 0 || !json_number(j, "x", c.pos.x) || !json_number(j, "y", c.pos.y) ||
+        !json_number(j, "z", c.pos.z))
+        return;
+    c.seen_s = now_s_;
+    if (candidates_.size() < 64)
+        candidates_.push_back(c);
+}
+
+void Sync::update_role()
+{
+    nv_status st{};
+    nv_get_status(client_, &st);
+    Role r = Role::Unknown;
+    if (st.connected && st.host_id >= 0)
+        r = st.host_id == st.client_id ? Role::Host : Role::Guest;
+    if (r == role_)
+        return;
+    role_ = r;
+    if (r == Role::Host) {
+        log("je suis l'hôte : mon trafic est partagé avec les autres");
+    } else if (r == Role::Guest) {
+        // Mes copies sont des entités de mission : le retrait du trafic ne les touche pas.
+        game_.clear_traffic();
+        log("je rejoins le monde de l'hôte : mon propre trafic est retiré");
+    }
+}
+
+int Sync::traffic_count() const
+{
+    if (role_ == Role::Host)
+        return static_cast<int>(
+            std::count_if(owned_.begin(), owned_.end(), [](auto& o) { return o.second.kind == NV_KIND_AMBIENT; }));
+    return static_cast<int>(std::count_if(copies_.begin(), copies_.end(), [](auto& c) {
+        return c.second.kind == NV_KIND_AMBIENT && c.second.handle.valid();
+    }));
+}
+
+void Sync::share_ambient(NativeHandle veh, uint64_t model)
+{
+    if (!veh.valid() || handle_in_use(veh) || traffic_count() >= kMaxTraffic)
+        return;
+    const uint32_t ref = nv_spawn(client_, NV_KIND_AMBIENT, model);
+    if (ref != 0)
+        owned_[ref] = Owned{NV_KIND_AMBIENT, veh, -1, 0}; // -1 : personne au volant, rien à annoncer
+}
+
+void Sync::update_traffic_host()
+{
+    if (!my_ped_.valid())
+        return;
+    const Vec3 me = game_.entity(my_ped_).coords();
+
+    // 1. Véhicules signalés par VISE, retrouvés par modèle et position.
+    for (auto it = candidates_.begin(); it != candidates_.end();) {
+        const double age = now_s_ - it->seen_s;
+        if (age < kCandidateMinAge) {
+            ++it;
+            continue;
+        }
+        const NativeHandle v = dist(it->pos, me) <= kAdoptRange
+                                   ? game_.closest_vehicle(it->pos, kCandidateRadius, it->model, kFindFlags)
+                                   : NativeHandle{};
+        if (v.valid() || age > kCandidateMaxAge) {
+            share_ambient(v, it->model);
+            it = candidates_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // 2. Recherche sans modèle autour de l'hôte (non vérifiée sur ce jeu).
+    const auto& p = kProbe[probe_index_++ % kProbe.size()];
+    const NativeHandle v = game_.closest_vehicle({me.x + p[0], me.y + p[1], me.z}, kProbeRadius, 0, kFindFlags);
+    if (v.valid() && !handle_in_use(v)) {
+        if (!probe_logged_) {
+            probe_logged_ = true;
+            log("la recherche de voitures sans modèle fonctionne : le trafic déjà présent est partagé");
+        }
+        if (dist(game_.entity(v).coords(), me) <= kAdoptRange)
+            share_ambient(v, game_.model_of(v));
+    }
+
+    // 3. Portée : le trafic trop loin de moi ou disparu n'est plus partagé.
+    for (auto it = owned_.begin(); it != owned_.end();) {
+        if (it->second.kind == NV_KIND_AMBIENT &&
+            (!game_.exists(it->second.handle) || dist(game_.entity(it->second.handle).coords(), me) > kTrafficRange)) {
+            nv_despawn(client_, it->first);
+            it = owned_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Sync::update_traffic_guest()
+{
+    candidates_.clear();
+    game_.suppress_traffic_this_frame();
+}
+
+} // namespace nonovi

@@ -43,6 +43,8 @@ pub enum Event {
     Refused(RefuseReason),
     PlayerJoined(ClientId, String),
     PlayerLeft(ClientId),
+    /// Nouvel hôte de la session (`None` : personne).
+    HostChanged(Option<ClientId>),
     Spawned {
         net_id: NetId,
         local_ref: Option<u32>,
@@ -77,6 +79,10 @@ pub struct Client {
     password: String,
     pub id: Option<ClientId>,
     pub refused: Option<RefuseReason>,
+    /// Hôte de la session : son trafic est celui de tous.
+    pub host: Option<ClientId>,
+    /// Type de chaque entité possédée (référence locale -> type).
+    owned_kinds: HashMap<u32, EntityKind>,
     tx: ReliableSender,
     rx: ReliableReceiver,
     seq: u32,
@@ -107,6 +113,8 @@ impl Client {
             password: password.into(),
             id: None,
             refused: None,
+            host: None,
+            owned_kinds: HashMap::new(),
             tx: ReliableSender::default(),
             rx: ReliableReceiver::default(),
             seq: 0,
@@ -134,11 +142,17 @@ impl Client {
         self.id.is_some()
     }
 
+    /// Vrai si ce client est l'hôte de la session.
+    pub fn is_host(&self) -> bool {
+        self.id.is_some() && self.host == self.id
+    }
+
     /// Demande la création d'une entité possédée. Renvoie sa référence locale.
     pub fn spawn(&mut self, kind: EntityKind, model: u64) -> u32 {
         let local_ref = self.next_local_ref;
         self.next_local_ref += 1;
         self.owned.insert(local_ref, None);
+        self.owned_kinds.insert(local_ref, kind);
         self.tx.push(Message::SpawnRequest { local_ref, kind, model });
         local_ref
     }
@@ -171,6 +185,7 @@ impl Client {
             None => {}
         }
         self.owned_states.remove(&local_ref);
+        self.owned_kinds.remove(&local_ref);
     }
 
     /// Envoie un état pour n'importe quelle entité, possédée ou non (tests de rejet).
@@ -229,6 +244,10 @@ impl Client {
             }
             Message::PlayerJoined { client_id, name } => self.events.push(Event::PlayerJoined(client_id, name)),
             Message::PlayerLeft { client_id } => self.events.push(Event::PlayerLeft(client_id)),
+            Message::HostChanged { host } => {
+                self.host = host;
+                self.events.push(Event::HostChanged(host));
+            }
             Message::Spawned { net_id, kind, model, owner, local_ref } => {
                 if let Some(r) = local_ref {
                     if self.despawn_pending.remove(&r) {
@@ -260,6 +279,7 @@ impl Client {
                         let local_ref = self.next_local_ref;
                         self.next_local_ref += 1;
                         self.owned.insert(local_ref, Some(net_id));
+                        self.owned_kinds.insert(local_ref, r.kind);
                         if let Some(p) = r.puppet {
                             self.owned_states.insert(local_ref, (p.pos, [0.0; 3], p.vel));
                         }
@@ -273,11 +293,12 @@ impl Client {
                     // On l'a perdue au profit d'un autre joueur.
                     self.owned.remove(&local_ref);
                     self.owned_states.remove(&local_ref);
+                    let kind = self.owned_kinds.remove(&local_ref).unwrap_or(EntityKind::Vehicle);
                     self.events.push(Event::OwnershipLost { net_id, local_ref });
                     self.remotes.insert(
                         net_id,
                         Remote {
-                            kind: EntityKind::Vehicle,
+                            kind,
                             model: 0,
                             owner,
                             buffer: SnapshotBuffer::default(),
@@ -325,7 +346,7 @@ impl Client {
         let t = self.render_time(local_us);
         let r = self.remotes.get(&net_id)?;
         let target = r.buffer.sample(t)?;
-        let cfg = if r.kind == EntityKind::Vehicle { CorrectionConfig::VEHICLE } else { CorrectionConfig::PLAYER };
+        let cfg = if r.kind.is_vehicle() { CorrectionConfig::VEHICLE } else { CorrectionConfig::PLAYER };
         if let Some(l) = local_pos {
             self.counters.max_error_m = self.counters.max_error_m.max(dist(l, target.pos));
         }
