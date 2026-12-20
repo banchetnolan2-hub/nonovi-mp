@@ -370,6 +370,14 @@ fn health_damage_world_and_traffic_handover() {
     assert_eq!(bob.remotes[&car_net].info.driver_model, 77, "Bob connaît le modèle du conducteur");
     assert!((bob.remotes[&ped_net].info.health - 0.5).abs() < 1e-6, "Bob connaît la santé d'Alice");
 
+    // Un « coup » énorme (bug vu en jeu : -4800 à chaque image) n'est jamais
+    // transmis ; un vrai coup l'est.
+    sim.clients[1].1.send_damage(ped_net, 4800.0);
+    sim.run(200_000, &mut |_, _, _| {});
+    assert!(
+        !sim.clients[0].1.events.iter().any(|e| matches!(e, Event::Damaged { .. })),
+        "un coup de 4800 points est ignoré par le serveur"
+    );
     // Bob frappe la copie du personnage d'Alice : Alice reçoit le coup.
     sim.clients[1].1.send_damage(ped_net, 30.0);
     // Bob s'approche de la voiture du trafic et en prend la propriété (personne au volant).
