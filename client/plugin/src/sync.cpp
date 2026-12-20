@@ -326,6 +326,10 @@ void Sync::update_copies(double)
 
         if (c.phase == Phase::Live && !game_.exists(c.handle)) {
             log("la copie " + std::to_string(r.net_id) + " a été retirée par le jeu : recréation");
+            if (!wide_clear_off_ && wide_clears_ > 0 && now_s_ - wide_clear_s_ < 1.5) {
+                wide_clear_off_ = true; // le nettoyage de zone touche aussi mes copies
+                log("le nettoyage de grande zone retire aussi mes copies : il est coupé");
+            }
             game_.remove_marker(c.marker);
             c.handle = {};
             c.seated = false;
