@@ -109,6 +109,8 @@ pub struct Client {
     pub events: Vec<Event>,
     pub counters: Counters,
     late_states: u16,
+    /// Datagrammes impossibles à encoder (trop gros) : doit rester à 0.
+    pub packets_too_big: u32,
     unreliable_out: Vec<Message>,
     /// Entités retirées avant que le serveur ait donné leur identifiant :
     /// on les retire dès que l'identifiant arrive.
@@ -147,6 +149,7 @@ impl Client {
             events: Vec::new(),
             counters: Counters::default(),
             late_states: 0,
+            packets_too_big: 0,
             unreliable_out: Vec::new(),
             despawn_pending: HashSet::new(),
             owned_info: HashMap::new(),
@@ -483,6 +486,7 @@ impl Client {
     /// À appeler à chaque image du jeu. Renvoie les datagrammes à envoyer au serveur.
     pub fn tick(&mut self, local_us: u64) -> Vec<Vec<u8>> {
         let mut unreliable = std::mem::take(&mut self.unreliable_out);
+        let mut states = Vec::new();
         if self.is_connected() {
             if local_us.saturating_sub(self.last_ping_us) >= 250_000 {
                 self.last_ping_us = local_us;
@@ -494,13 +498,7 @@ impl Client {
                 let now = self.clock.server_now(local_us);
                 for (r, (pos, rot, vel)) in &self.owned_states {
                     if let Some(Some(net_id)) = self.owned.get(r) {
-                        unreliable.push(Message::State(EntityState {
-                            net_id: *net_id,
-                            time_us: now,
-                            pos: *pos,
-                            rot: *rot,
-                            vel: *vel,
-                        }));
+                        states.push(EntityState { net_id: *net_id, time_us: now, pos: *pos, rot: *rot, vel: *vel });
                     }
                 }
             }
@@ -512,13 +510,19 @@ impl Client {
         }
         let reliable = self.tx.due(local_us, 16);
         let acks = self.rx.take_acks();
-        if reliable.is_empty() && acks.is_empty() && unreliable.is_empty() {
-            return Vec::new();
-        }
-        // Les états tiennent largement : 32 entités maximum par joueur.
-        self.seq += 1;
-        let p = Packet { protocol: PROTOCOL_VERSION, seq: self.seq, reliable, acks, unreliable };
-        encode(&p).map(|b| vec![b]).unwrap_or_default()
+        // Un hôte peut posséder ~50 entités : leurs états ne tiennent pas dans
+        // un seul datagramme, on les répartit.
+        let seq = &mut self.seq;
+        let (out, failed) = encode_split(
+            Outbox { reliable, acks, unreliable, states },
+            |s| s.into_iter().map(Message::State).collect(),
+            || {
+                *seq += 1;
+                *seq
+            },
+        );
+        self.packets_too_big = self.packets_too_big.saturating_add(failed);
+        out
     }
 }
 

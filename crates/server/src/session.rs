@@ -43,7 +43,6 @@ impl Default for Config {
 pub type Outgoing = (SocketAddr, Vec<u8>);
 
 const FAR_DIVIDER: u64 = 6;
-const STATES_PER_PACKET: usize = 20;
 const RELIABLE_PER_PACKET: usize = 16;
 const EVENT_LOG: usize = 200;
 /// Plus gros coup transmis (points de vie). Au-delà, c'est un bug de client, pas un tir.
@@ -584,46 +583,33 @@ impl Server {
         // 4. Assemblage des datagrammes.
         let mut out = Vec::new();
         for c in self.clients.values_mut() {
-            let mut reliable = c.tx.due(now_us, RELIABLE_PER_PACKET);
-            let mut acks = c.rx.take_acks();
+            let reliable = c.tx.due(now_us, RELIABLE_PER_PACKET);
+            let acks = c.rx.take_acks();
             let mut unreliable = std::mem::take(&mut c.unreliable_out);
             unreliable.extend(c.pending_pongs.drain(..).map(|(client_time_us, server_recv_us)| Message::Pong {
                 client_time_us,
                 server_recv_us,
                 server_send_us: now_us,
             }));
-            let mut states: Vec<EntityState> = std::mem::take(&mut c.states_out).into_values().collect();
-            loop {
-                let take = states.len().min(STATES_PER_PACKET);
-                if !states.is_empty() {
-                    unreliable.push(Message::States(states.drain(..take).collect()));
-                }
-                if reliable.is_empty() && acks.is_empty() && unreliable.is_empty() {
-                    break;
-                }
-                c.seq_out = c.seq_out.wrapping_add(1);
-                let p = Packet {
-                    protocol: PROTOCOL_VERSION,
-                    seq: c.seq_out,
-                    reliable: std::mem::take(&mut reliable),
-                    acks: std::mem::take(&mut acks),
-                    unreliable: std::mem::take(&mut unreliable),
-                };
-                match encode(&p) {
-                    Ok(bytes) => {
-                        c.stats.bytes_out += bytes.len() as u64;
-                        self.counters.bytes_out += bytes.len() as u64;
-                        out.push((c.addr, bytes));
-                    }
-                    Err(e) => {
-                        // Ne devrait pas arriver avec les limites ci-dessus : on le signale.
-                        self.counters.encode_errors += 1;
-                        tracing::warn!("paquet pour #{} non envoyé : {e}", c.id);
-                    }
-                }
-                if states.is_empty() {
-                    break;
-                }
+            let states: Vec<EntityState> = std::mem::take(&mut c.states_out).into_values().collect();
+            let seq = &mut c.seq_out;
+            let (datagrams, failed) = encode_split(
+                Outbox { reliable, acks, unreliable, states },
+                |s| vec![Message::States(s)],
+                || {
+                    *seq = seq.wrapping_add(1);
+                    *seq
+                },
+            );
+            if failed > 0 {
+                // Ne devrait pas arriver : le découpage s'adapte à la taille.
+                self.counters.encode_errors += u64::from(failed);
+                tracing::warn!("{failed} paquet(s) pour #{} non envoyé(s) : trop gros", c.id);
+            }
+            for bytes in datagrams {
+                c.stats.bytes_out += bytes.len() as u64;
+                self.counters.bytes_out += bytes.len() as u64;
+                out.push((c.addr, bytes));
             }
         }
         out

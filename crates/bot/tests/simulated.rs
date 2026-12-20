@@ -398,3 +398,55 @@ fn health_damage_world_and_traffic_handover() {
     assert_eq!(sim.server.owner_of(car_net), Some(alice_id));
     assert!(sim.clients[1].1.remotes.contains_key(&car_net), "chez Bob, elle redevient une copie");
 }
+
+/// Partie réelle vue en jeu : l'hôte partage ~48 voitures du trafic (avec
+/// conducteur) et en change souvent ; l'invité arrive ensuite. Il doit tout
+/// recevoir et voir l'hôte bouger.
+#[test]
+fn guest_joins_busy_host_and_sees_everything() {
+    let mut sim = Sim::new(Link { latency_us: 25_000, jitter_us: 5_000, loss: 0.01 }, 21);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    let ped = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let mut cars: Vec<u32> = (0..48).map(|k| sim.clients[0].1.spawn(EntityKind::Ambient, 100 + k)).collect();
+    sim.run(1_000_000, &mut |_, _, _| {});
+    for &r in &cars {
+        sim.clients[0].1.set_info(r, |i| i.driver_model = 0xABCDEF);
+    }
+    let drive = |cars: &Vec<u32>| {
+        let cars = cars.clone();
+        move |i: usize, c: &mut Client, t: f64| {
+            if i == 0 {
+                let (pos, rot, vel) = circle(0).at(t);
+                c.set_owned_state(ped, pos, rot, vel);
+                for (k, r) in cars.iter().enumerate() {
+                    let (pos, rot, vel) = circle(k + 1).at(t);
+                    c.set_owned_state(*r, pos, rot, vel);
+                }
+            }
+        }
+    };
+    sim.run(1_000_000, &mut drive(&cars));
+    sim.add("bob", "");
+    // L'hôte renouvelle son trafic pendant que Bob arrive.
+    for round in 0..10 {
+        let old = cars.remove(0);
+        sim.clients[0].1.despawn(old);
+        let r = sim.clients[0].1.spawn(EntityKind::Ambient, 500 + round);
+        sim.clients[0].1.set_info(r, |i| i.driver_model = 0x123456);
+        cars.push(r);
+        sim.run(200_000, &mut drive(&cars));
+    }
+    sim.run(3_000_000, &mut drive(&cars));
+    let d = sim.server.diagnostics(sim.now);
+    assert_eq!(d.encode_errors, 0, "aucun paquet trop gros");
+    let bob = &sim.clients[1].1;
+    assert_eq!(bob.remotes.len(), 49, "Bob voit l'hôte et ses 48 voitures");
+    let alice_net = sim.clients[0].1.net_id(ped).unwrap();
+    let with_states = bob.remotes.values().filter(|r| !r.buffer.is_empty()).count();
+    assert_eq!(with_states, 49, "Bob reçoit les états de toutes les entités de l'hôte");
+    assert_eq!(sim.clients[0].1.packets_too_big, 0, "l'hôte n'a perdu aucun datagramme");
+    let seen = bob.remotes[&alice_net].buffer.latest().map(|s| s.pos).unwrap();
+    let (real, _, _) = circle(0).at(sim.now as f64 / 1e6);
+    assert!(dist(seen, real) < 5.0, "Bob voit l'hôte où il est : écart {}", dist(seen, real));
+}
