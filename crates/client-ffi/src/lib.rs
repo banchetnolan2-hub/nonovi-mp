@@ -1,0 +1,369 @@
+//! Interface C du client NonoVI. Voir `include/nonovi_client.h` : chaque
+//! fonction y est documentée, et les deux fichiers doivent rester alignés.
+//!
+//! Aucune panique ne doit traverser la frontière C : elle ferait tomber le
+//! jeu. Chaque fonction passe donc par [`guard`], qui renvoie une valeur
+//! neutre et compte l'erreur.
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::collections::VecDeque;
+use std::ffi::{c_char, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nonovi_client::udp::UdpClient;
+use nonovi_client::Event;
+use nonovi_protocol::{EntityKind, VehicleInfo};
+use nonovi_sync::{Command, Mode};
+
+static INTERNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub struct NvClient {
+    udp: UdpClient,
+    events: VecDeque<NvEvent>,
+    refused: Option<String>,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NvVec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl NvVec3 {
+    fn arr(self) -> [f32; 3] {
+        [self.x, self.y, self.z]
+    }
+    fn from(a: [f32; 3]) -> Self {
+        Self { x: a[0], y: a[1], z: a[2] }
+    }
+}
+
+pub const NV_KIND_PLAYER: i32 = 0;
+pub const NV_KIND_VEHICLE: i32 = 1;
+pub const NV_CMD_NONE: i32 = 0;
+pub const NV_CMD_STEER: i32 = 1;
+pub const NV_CMD_SNAP: i32 = 2;
+pub const NV_CMD_FREEZE: i32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NvEvent {
+    pub kind: i32,
+    pub net_id: u32,
+    pub local_ref: u32,
+    pub client_id: i32,
+    pub text: [u8; 128],
+}
+
+impl NvEvent {
+    fn new(kind: i32, net_id: u32, local_ref: u32, client_id: i32, text: &str) -> Self {
+        let mut e = Self { kind, net_id, local_ref, client_id, text: [0; 128] };
+        copy_str(&mut e.text, text);
+        e
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NvRemoteInfo {
+    pub net_id: u32,
+    pub kind: i32,
+    pub model: u64,
+    pub owner: i32,
+    pub driver: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NvCommand {
+    pub cmd: i32,
+    pub pos: NvVec3,
+    pub rot_deg: NvVec3,
+    pub vel: NvVec3,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NvStatus {
+    pub connected: i32,
+    pub client_id: i32,
+    pub rtt_ms: f32,
+    pub delay_ms: f32,
+    pub jitter_ms: f32,
+    pub remotes: u32,
+    pub owned: u32,
+    pub extrapolating: u32,
+    pub stale: u32,
+    pub max_error_m: f32,
+    pub snaps: u32,
+    pub io_errors: u64,
+    pub internal_errors: u64,
+    pub refused: [u8; 64],
+}
+
+/// Copie `s` dans `dst` en UTF-8 tronqué proprement, terminé par 0.
+fn copy_str(dst: &mut [u8], s: &str) {
+    let mut n = s.len().min(dst.len() - 1);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    dst[..n].copy_from_slice(&s.as_bytes()[..n]);
+    dst[n] = 0;
+}
+
+fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(_) => {
+            INTERNAL_ERRORS.fetch_add(1, Ordering::Relaxed);
+            fallback
+        }
+    }
+}
+
+unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(p) }.to_str().ok()
+}
+
+unsafe fn client<'a>(c: *mut NvClient) -> Option<&'a mut NvClient> {
+    unsafe { c.as_mut() }
+}
+
+fn opt_id(id: Option<u16>) -> i32 {
+    id.map_or(-1, i32::from)
+}
+
+impl NvClient {
+    /// Transforme les événements du client en événements C.
+    fn drain_events(&mut self) {
+        for e in self.udp.client.events.drain(..) {
+            let ev = match e {
+                Event::Connected(id) => NvEvent::new(1, 0, 0, id.into(), ""),
+                Event::Refused(r) => {
+                    let text = format!("{r:?}");
+                    self.refused = Some(text.clone());
+                    NvEvent::new(2, 0, 0, -1, &text)
+                }
+                Event::PlayerJoined(id, name) => NvEvent::new(3, 0, 0, id.into(), &name),
+                Event::PlayerLeft(id) => NvEvent::new(4, 0, 0, id.into(), ""),
+                Event::Spawned { net_id, local_ref } => NvEvent::new(5, net_id, local_ref.unwrap_or(0), -1, ""),
+                Event::Despawned(net_id) => NvEvent::new(6, net_id, 0, -1, ""),
+                Event::OwnerChanged { net_id, owner } => NvEvent::new(7, net_id, 0, opt_id(owner), ""),
+                Event::OwnershipGained { net_id, local_ref } => NvEvent::new(8, net_id, local_ref, -1, ""),
+                Event::OwnershipLost { net_id, local_ref } => NvEvent::new(9, net_id, local_ref, -1, ""),
+                Event::Rejected(what) => NvEvent::new(10, 0, 0, -1, &what),
+            };
+            self.events.push_back(ev);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_connect(
+    server: *const c_char,
+    name: *const c_char,
+    password: *const c_char,
+) -> *mut NvClient {
+    guard(std::ptr::null_mut(), || {
+        let (Some(server), Some(name)) = (unsafe { cstr(server) }, unsafe { cstr(name) }) else {
+            return std::ptr::null_mut();
+        };
+        let password = unsafe { cstr(password) }.unwrap_or("");
+        match UdpClient::connect(server, name, password) {
+            Ok(udp) => Box::into_raw(Box::new(NvClient { udp, events: VecDeque::new(), refused: None })),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_destroy(c: *mut NvClient) {
+    guard((), || {
+        if !c.is_null() {
+            let mut b = unsafe { Box::from_raw(c) };
+            b.udp.disconnect();
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_pump(c: *mut NvClient) -> u64 {
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else { return 0 };
+        let now = c.udp.pump();
+        c.drain_events();
+        now
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_poll_event(c: *mut NvClient, out: *mut NvEvent) -> i32 {
+    guard(0, || {
+        let (Some(c), Some(out)) = (unsafe { client(c) }, unsafe { out.as_mut() }) else { return 0 };
+        match c.events.pop_front() {
+            Some(e) => {
+                *out = e;
+                1
+            }
+            None => 0,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_spawn(c: *mut NvClient, kind: i32, model: u64) -> u32 {
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else { return 0 };
+        let kind = if kind == NV_KIND_VEHICLE { EntityKind::Vehicle } else { EntityKind::Player };
+        c.udp.client.spawn(kind, model)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_net_id(c: *mut NvClient, local_ref: u32) -> u32 {
+    guard(0, || unsafe { client(c) }.and_then(|c| c.udp.client.net_id(local_ref)).unwrap_or(0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_owned(c: *mut NvClient, local_ref: u32, pos: NvVec3, rot_deg: NvVec3, vel: NvVec3) {
+    guard((), || {
+        let Some(c) = (unsafe { client(c) }) else { return };
+        // Un NaN (entité en cours de chargement) serait rejeté par le serveur : on ne l'envoie pas.
+        let all = [pos.arr(), rot_deg.arr(), vel.arr()];
+        if all.iter().flatten().all(|v| v.is_finite()) {
+            c.udp.client.set_owned_state(local_ref, pos.arr(), rot_deg.arr(), vel.arr());
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_despawn(c: *mut NvClient, local_ref: u32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.despawn(local_ref);
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_driver(c: *mut NvClient, local_ref: u32, driver: i32) {
+    guard((), || {
+        let Some(c) = (unsafe { client(c) }) else { return };
+        let Some(net_id) = c.udp.client.net_id(local_ref) else { return };
+        let driver = u16::try_from(driver).ok();
+        c.udp.client.update_vehicle(net_id, VehicleInfo { seats: vec![driver], ..VehicleInfo::default() });
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_take_ownership(c: *mut NvClient, net_id: u32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.take_ownership(net_id);
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_remote_count(c: *mut NvClient) -> u32 {
+    guard(0, || unsafe { client(c) }.map_or(0, |c| c.udp.client.remotes.len() as u32))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut NvRemoteInfo) -> i32 {
+    guard(0, || {
+        let (Some(c), Some(out)) = (unsafe { client(c) }, unsafe { out.as_mut() }) else { return 0 };
+        let Some((&net_id, r)) = c.udp.client.remotes.iter().nth(index as usize) else { return 0 };
+        *out = NvRemoteInfo {
+            net_id,
+            kind: if r.kind == EntityKind::Vehicle { NV_KIND_VEHICLE } else { NV_KIND_PLAYER },
+            model: r.model,
+            owner: opt_id(r.owner),
+            driver: opt_id(r.info.seats.first().copied().flatten()),
+        };
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_remote_command(
+    c: *mut NvClient,
+    net_id: u32,
+    local_pos: *const NvVec3,
+    out: *mut NvCommand,
+) -> i32 {
+    guard(0, || {
+        let (Some(c), Some(out)) = (unsafe { client(c) }, unsafe { out.as_mut() }) else { return 0 };
+        if !c.udp.client.remotes.contains_key(&net_id) {
+            return 0;
+        }
+        let local = unsafe { local_pos.as_ref() }.map(|p| p.arr()).filter(|p| p.iter().all(|v| v.is_finite()));
+        let now = c.udp.now_us();
+        *out = match c.udp.client.remote_command(net_id, local, now) {
+            None => NvCommand::default(),
+            Some((cmd, target)) => match cmd {
+                Command::Steer { vel, rot } => NvCommand {
+                    cmd: NV_CMD_STEER,
+                    pos: NvVec3::from(target.pos),
+                    rot_deg: NvVec3::from(rot),
+                    vel: NvVec3::from(vel),
+                },
+                Command::Snap { pos, rot, vel } => NvCommand {
+                    cmd: NV_CMD_SNAP,
+                    pos: NvVec3::from(pos),
+                    rot_deg: NvVec3::from(rot),
+                    vel: NvVec3::from(vel),
+                },
+                Command::Freeze { pos, rot } => NvCommand {
+                    cmd: NV_CMD_FREEZE,
+                    pos: NvVec3::from(pos),
+                    rot_deg: NvVec3::from(rot),
+                    vel: NvVec3::default(),
+                },
+            },
+        };
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nv_get_status(c: *mut NvClient, out: *mut NvStatus) {
+    guard((), || {
+        let (Some(c), Some(out)) = (unsafe { client(c) }, unsafe { out.as_mut() }) else { return };
+        let cl = &c.udp.client;
+        let t = cl.render_time(c.udp.now_us());
+        let (mut extrapolating, mut stale) = (0, 0);
+        for r in cl.remotes.values() {
+            match r.buffer.sample(t).map(|s| s.mode) {
+                Some(Mode::Extrapolated { .. }) => extrapolating += 1,
+                Some(Mode::Stale { .. }) => stale += 1,
+                _ => {}
+            }
+        }
+        let mut refused = [0u8; 64];
+        copy_str(&mut refused, c.refused.as_deref().unwrap_or(""));
+        *out = NvStatus {
+            connected: i32::from(cl.is_connected()),
+            client_id: opt_id(cl.id),
+            rtt_ms: cl.clock.last_rtt_us().unwrap_or(0) as f32 / 1000.0,
+            delay_ms: cl.jitter.delay_us() as f32 / 1000.0,
+            jitter_ms: cl.jitter.jitter_us() as f32 / 1000.0,
+            remotes: cl.remotes.len() as u32,
+            owned: cl.owned.len() as u32,
+            extrapolating,
+            stale,
+            max_error_m: cl.counters.max_error_m,
+            snaps: u32::from(cl.counters.snaps),
+            io_errors: c.udp.io_errors,
+            internal_errors: INTERNAL_ERRORS.load(Ordering::Relaxed),
+            refused,
+        };
+    })
+}

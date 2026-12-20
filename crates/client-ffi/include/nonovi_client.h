@@ -1,0 +1,122 @@
+/* Interface C du client NonoVI (crate nonovi-client-ffi).
+ *
+ * Toute la logique réseau (protocole, canal fiable, horloge, interpolation,
+ * correction) est en Rust et testée sans le jeu. Le plugin C++ ne fait que
+ * lire et piloter les entités du jeu avec ces fonctions.
+ *
+ * Règles :
+ *  - un seul thread appelle ces fonctions (le thread de script du jeu) ;
+ *  - aucune fonction ne bloque ; nv_pump est à appeler une fois par image ;
+ *  - aucune ne laisse passer de panique Rust : en cas d'erreur interne, elle
+ *    renvoie une valeur neutre (0, NULL) et incrémente nv_status.internal_errors.
+ *  - les angles sont en degrés [pitch, roll, yaw] ; les vitesses en m/s. */
+#ifndef NONOVI_CLIENT_H
+#define NONOVI_CLIENT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct nv_client nv_client;
+
+typedef struct nv_vec3 { float x, y, z; } nv_vec3;
+
+enum { NV_KIND_PLAYER = 0, NV_KIND_VEHICLE = 1 };
+
+/* Commande à appliquer à une copie distante (voir nv_remote_command). */
+enum {
+    NV_CMD_NONE = 0,   /* pas encore d'état reçu : ne rien faire */
+    NV_CMD_STEER = 1,  /* SET_ENTITY_VELOCITY(vel) + SET_ENTITY_ROTATION(rot) */
+    NV_CMD_SNAP = 2,   /* SET_ENTITY_COORDS_NO_OFFSET(pos) + rotation + vitesse */
+    NV_CMD_FREEZE = 3  /* plus de données : FREEZE_ENTITY_POSITION à pos */
+};
+
+enum {
+    NV_EV_CONNECTED = 1,         /* client_id */
+    NV_EV_REFUSED = 2,           /* text = raison */
+    NV_EV_PLAYER_JOINED = 3,     /* client_id, text = nom */
+    NV_EV_PLAYER_LEFT = 4,       /* client_id */
+    NV_EV_SPAWNED = 5,           /* net_id, local_ref (0 si entité d'un autre joueur) */
+    NV_EV_DESPAWNED = 6,         /* net_id : supprimer la copie locale */
+    NV_EV_OWNER_CHANGED = 7,     /* net_id, client_id (-1 : orpheline) */
+    NV_EV_OWNERSHIP_GAINED = 8,  /* net_id, local_ref : la copie devient la nôtre */
+    NV_EV_OWNERSHIP_LOST = 9,    /* net_id, local_ref : la nôtre devient une copie */
+    NV_EV_REJECTED = 10          /* text = ce que le serveur a refusé */
+};
+
+typedef struct nv_event {
+    int32_t type;
+    uint32_t net_id;
+    uint32_t local_ref;
+    int32_t client_id;
+    char text[128]; /* UTF-8, terminé par 0 */
+} nv_event;
+
+typedef struct nv_remote_info {
+    uint32_t net_id;
+    int32_t kind;   /* NV_KIND_* */
+    uint64_t model; /* hachage 64 bits du modèle */
+    int32_t owner;  /* id du joueur propriétaire, -1 si aucun */
+    int32_t driver; /* véhicule : id du joueur au volant, -1 si personne */
+} nv_remote_info;
+
+typedef struct nv_command {
+    int32_t cmd; /* NV_CMD_* */
+    nv_vec3 pos;
+    nv_vec3 rot_deg;
+    nv_vec3 vel;
+} nv_command;
+
+typedef struct nv_status {
+    int32_t connected;
+    int32_t client_id; /* -1 avant la connexion */
+    float rtt_ms;
+    float delay_ms;   /* délai d'interpolation */
+    float jitter_ms;
+    uint32_t remotes; /* copies connues */
+    uint32_t owned;   /* entités possédées */
+    uint32_t extrapolating;
+    uint32_t stale;
+    float max_error_m; /* depuis le dernier rapport (1 s) */
+    uint32_t snaps;    /* recalages depuis le dernier rapport */
+    uint64_t io_errors;
+    uint64_t internal_errors;
+    char refused[64]; /* raison du refus, vide sinon */
+} nv_status;
+
+/* Crée le client et envoie la demande de connexion. server = "ip:port".
+ * Renvoie NULL si l'adresse est invalide ou si le socket ne peut être créé. */
+nv_client *nv_connect(const char *server, const char *name, const char *password);
+/* Annonce le départ et libère le client. Accepte NULL. */
+void nv_destroy(nv_client *c);
+/* Réception + envoi. Renvoie l'heure locale du client en µs. */
+uint64_t nv_pump(nv_client *c);
+/* Renvoie 1 et remplit *out s'il reste un événement, 0 sinon. */
+int32_t nv_poll_event(nv_client *c, nv_event *out);
+
+/* Entités possédées. local_ref = référence locale, jamais 0. */
+uint32_t nv_spawn(nv_client *c, int32_t kind, uint64_t model);
+uint32_t nv_net_id(nv_client *c, uint32_t local_ref); /* 0 tant que le serveur n'a pas répondu */
+void nv_set_owned(nv_client *c, uint32_t local_ref, nv_vec3 pos, nv_vec3 rot_deg, nv_vec3 vel);
+void nv_despawn(nv_client *c, uint32_t local_ref);
+/* Conducteur d'un véhicule possédé (driver = id joueur, -1 = personne). */
+void nv_set_driver(nv_client *c, uint32_t local_ref, int32_t driver);
+/* Demande à devenir propriétaire d'un véhicule distant (en prenant le volant). */
+void nv_take_ownership(nv_client *c, uint32_t net_id);
+
+/* Entités distantes. */
+uint32_t nv_remote_count(nv_client *c);
+int32_t nv_remote_at(nv_client *c, uint32_t index, nv_remote_info *out);
+/* local_pos = position actuelle de la copie dans le jeu, ou NULL si elle
+ * n'existe pas encore. Renvoie 1 et remplit *out, 0 si l'entité est inconnue. */
+int32_t nv_remote_command(nv_client *c, uint32_t net_id, const nv_vec3 *local_pos, nv_command *out);
+
+void nv_get_status(nv_client *c, nv_status *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NONOVI_CLIENT_H */

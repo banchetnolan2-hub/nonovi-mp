@@ -4,15 +4,20 @@
 //! véhicule qui tourne autour à vitesse constante. Une perte et une latence
 //! artificielles peuvent être ajoutées à l'envoi et à la réception, pour
 //! reproduire une mauvaise connexion sur une seule machine.
+//!
+//! Avec `--follow`, les bots attendent qu'un joueur humain (nom ne commençant
+//! pas par « bot ») soit dans la partie, puis tournent autour de l'endroit où
+//! il se trouve, avec de vrais modèles du jeu : on peut ainsi tester le plugin
+//! seul, en regardant les copies des bots dans son propre jeu.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
 use nonovi_bot::trajectory::Circle;
 use nonovi_bot::{Client, Event};
-use nonovi_protocol::{EntityKind, DEFAULT_PORT, MAX_DATAGRAM};
+use nonovi_protocol::{ClientId, EntityKind, VehicleInfo, DEFAULT_PORT, MAX_DATAGRAM};
 use rand::Rng;
 
 #[derive(Parser, Debug)]
@@ -33,7 +38,35 @@ struct Args {
     /// Latence artificielle ajoutée dans chaque sens (ms).
     #[arg(long, default_value_t = 0)]
     latency_ms: u64,
+    /// Tourner autour du premier joueur humain au lieu de l'origine du monde.
+    #[arg(long)]
+    follow: bool,
+    /// Vitesse des véhicules (m/s). Par défaut 15, 20, 25… ; 10 avec --follow.
+    #[arg(long)]
+    speed: Option<f32>,
+    /// Modèle des véhicules (hachage 64 bits du jeu). Par défaut : la berline
+    /// de l'exemple de la documentation VISE.
+    #[arg(long, value_parser = parse_hash, default_value = "0xBF0A70C52349C98F")]
+    vehicle_model: u64,
+    /// Modèle des personnages. Par défaut : celui du joueur suivi.
+    #[arg(long, value_parser = parse_hash)]
+    ped_model: Option<u64>,
+    /// Les personnages marchent à côté au lieu de conduire.
+    #[arg(long)]
+    walk: bool,
 }
+
+fn parse_hash(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let r = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => t.parse(),
+    };
+    r.map_err(|e| format!("hachage invalide « {s} » : {e}"))
+}
+
+/// Distance au-delà de laquelle les bots rejoignent le joueur suivi.
+const REANCHOR_M: f32 = 150.0;
 
 struct Bot {
     socket: UdpSocket,
@@ -41,6 +74,7 @@ struct Bot {
     circle: Circle,
     vehicle: Option<u32>,
     player: Option<u32>,
+    driver_sent: bool,
     /// Datagrammes retenus pour simuler la latence : (heure de livraison, entrant ?, octets).
     delayed: VecDeque<(Instant, bool, Vec<u8>)>,
 }
@@ -59,10 +93,11 @@ fn main() -> std::io::Result<()> {
             circle: Circle {
                 center: [60.0 * i as f32, 0.0, 30.0],
                 radius: 25.0 + 5.0 * i as f32,
-                speed: 15.0 + 5.0 * i as f32,
+                speed: args.speed.unwrap_or(if args.follow { 10.0 } else { 15.0 + 5.0 * i as f32 }),
             },
             vehicle: None,
             player: None,
+            driver_sent: false,
             delayed: VecDeque::new(),
         });
     }
@@ -71,6 +106,9 @@ fn main() -> std::io::Result<()> {
     let frame = Duration::from_micros(16_667);
     let mut last_print = Instant::now();
     let mut buf = [0u8; MAX_DATAGRAM + 1];
+    let mut names: HashMap<ClientId, String> = HashMap::new();
+    let mut anchor: Option<[f32; 3]> = None;
+    let mut human_model = None;
     loop {
         let now = Instant::now();
         if args.seconds > 0 && now - start > Duration::from_secs(args.seconds) {
@@ -78,20 +116,61 @@ fn main() -> std::io::Result<()> {
         }
         let local_us = (now - start).as_micros() as u64;
         let t = local_us as f64 / 1e6;
-        for b in &mut bots {
+        if args.follow {
+            if let Some((pos, model)) = find_human(&bots[0].client, &names) {
+                human_model = Some(model);
+                let far = anchor.is_none_or(|a| nonovi_sync::dist(a, pos) > REANCHOR_M);
+                if far {
+                    tracing::info!(
+                        "joueur suivi en ({:.0}, {:.0}, {:.0}) : les bots tournent autour",
+                        pos[0],
+                        pos[1],
+                        pos[2]
+                    );
+                    anchor = Some(pos);
+                    for (i, b) in bots.iter_mut().enumerate() {
+                        b.circle.center = [pos[0], pos[1], pos[2]];
+                        b.circle.radius = 20.0 + 8.0 * i as f32;
+                    }
+                }
+            }
+        }
+        let ready = !args.follow || anchor.is_some();
+        for (i, b) in bots.iter_mut().enumerate() {
             while let Ok((len, _)) = b.socket.recv_from(&mut buf) {
                 if !rng.gen_bool(args.loss) {
                     b.delayed.push_back((now + latency, true, buf[..len].to_vec()));
                 }
             }
-            if b.client.is_connected() && b.vehicle.is_none() {
-                b.player = Some(b.client.spawn(EntityKind::Player, 1));
-                b.vehicle = Some(b.client.spawn(EntityKind::Vehicle, 2));
+            if b.client.is_connected() && b.vehicle.is_none() && ready {
+                let (ped, veh) = if args.follow {
+                    (args.ped_model.or(human_model).unwrap_or(1), args.vehicle_model)
+                } else {
+                    (1, 2)
+                };
+                b.player = Some(b.client.spawn(EntityKind::Player, ped));
+                b.vehicle = Some(b.client.spawn(EntityKind::Vehicle, veh));
             }
             if let (Some(v), Some(p)) = (b.vehicle, b.player) {
                 let (pos, rot, vel) = b.circle.at(t);
                 b.client.set_owned_state(v, pos, rot, vel);
-                b.client.set_owned_state(p, b.circle.center, [0.0; 3], [0.0; 3]);
+                if args.follow && !args.walk {
+                    // Au volant : le personnage suit le véhicule, et le serveur sait qui conduit.
+                    b.client.set_owned_state(p, pos, rot, vel);
+                    if let (false, Some(net_id), Some(id)) = (b.driver_sent, b.client.net_id(v), b.client.id) {
+                        b.client
+                            .update_vehicle(net_id, VehicleInfo { seats: vec![Some(id)], ..VehicleInfo::default() });
+                        b.driver_sent = true;
+                    }
+                } else if args.follow {
+                    // À pied : petit cercle au pas, à quelques mètres du joueur suivi.
+                    let c = b.circle.center;
+                    let walk = Circle { center: [c[0] - 5.0 - 3.0 * i as f32, c[1], c[2]], radius: 3.0, speed: 1.4 };
+                    let (wp, wr, wv) = walk.at(t);
+                    b.client.set_owned_state(p, wp, wr, wv);
+                } else {
+                    b.client.set_owned_state(p, b.circle.center, [0.0; 3], [0.0; 3]);
+                }
             }
             b.client.step_puppets(local_us, frame.as_secs_f32());
             for bytes in b.client.tick(local_us) {
@@ -112,6 +191,9 @@ fn main() -> std::io::Result<()> {
                     Event::Refused(r) => tracing::error!("{} refusé : {r:?}", b.client.name),
                     Event::Rejected(w) => tracing::warn!("{} rejeté : {w}", b.client.name),
                     Event::Connected(id) => tracing::info!("{} connecté (#{id})", b.client.name),
+                    Event::PlayerJoined(id, name) => {
+                        names.insert(id, name);
+                    }
                     _ => {}
                 }
             }
@@ -135,4 +217,14 @@ fn main() -> std::io::Result<()> {
         let _ = b.socket.send_to(&bye, args.server);
     }
     Ok(())
+}
+
+/// Position et modèle du personnage du premier joueur humain vu par `c`.
+fn find_human(c: &Client, names: &HashMap<ClientId, String>) -> Option<([f32; 3], u64)> {
+    c.remotes.values().find_map(|r| {
+        let owner = r.owner?;
+        let human = names.get(&owner).is_some_and(|n| !n.starts_with("bot"));
+        (human && r.kind == EntityKind::Player).then_some(())?;
+        Some((r.puppet?.pos, r.model))
+    })
 }

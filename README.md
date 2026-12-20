@@ -1,9 +1,9 @@
 # NonoVI — multijoueur
 
-Serveur de session, protocole et outils de test pour synchroniser plusieurs
-instances du jeu lancées avec VODKA. Le client en jeu (plugin VISE en C++)
-viendra dans une étape suivante. Ce dépôt contient tout ce qui se teste
-**sans le jeu**.
+Serveur de session, protocole, client en jeu (plugin VISE) et outils de test
+pour synchroniser plusieurs instances du jeu lancées avec VODKA. Tout ce qui
+peut se tester **sans le jeu** est en Rust et couvert par des tests ; le
+plugin C++ ne fait que lire et piloter les entités du jeu.
 
 L'audit qui justifie ces choix : [Audit multijoueur NonoVI](https://claude.ai/artifact/SufuRLsDfccYrVKbaTDMEZ).
 
@@ -14,7 +14,11 @@ L'audit qui justifie ces choix : [Audit multijoueur NonoVI](https://claude.ai/ar
 | `crates/protocol` | Messages, encodage binaire (`postcard`), canal fiable au-dessus d'UDP |
 | `crates/sync` | Horloge (NTP simplifié), délai d'interpolation adaptatif, tampon de snapshots, interpolation de Hermite, correction des copies |
 | `crates/server` | Serveur : sessions, entités, propriété, relais des états, tableau de diagnostic HTTP |
-| `crates/bot` | Client de référence sans jeu, bots, tests de bout en bout sur réseau simulé |
+| `crates/client` | Client réseau : connexion, horloge, copies distantes, commandes de correction ; transport UDP |
+| `crates/client-ffi` | Le même client exposé en C (`include/nonovi_client.h`), lié dans le plugin |
+| `crates/bot` | Bots (dont `--follow` pour tester seul en jeu), tests de bout en bout sur réseau simulé, `nonovi-echo` |
+| `client/plugin` | Plugin VISE `nonovi-client.asi` : voir [son README](client/plugin/README.md) |
+| `client/probe` | Plugin de test réseau de l'étape 1 (résultat : un plugin peut parler UDP hors de la machine) |
 
 ## Modèle d'autorité
 

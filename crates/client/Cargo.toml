@@ -1,0 +1,11 @@
+[package]
+name = "nonovi-client"
+description = "Logique réseau du client NonoVI, sans dépendance au jeu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nonovi-protocol.workspace = true
+nonovi-sync.workspace = true

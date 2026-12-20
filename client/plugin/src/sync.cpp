@@ -1,0 +1,451 @@
+#include "sync.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <set>
+
+namespace nonovi {
+
+namespace {
+
+// Délais de création d'une copie (secondes).
+constexpr double kModelTimeout = 15.0;  // chargement du modèle
+constexpr double kCreateTimeout = 5.0;  // file de création du jeu occupée
+constexpr double kFindTimeout = 5.0;    // entité créée mais pas encore retrouvée
+constexpr double kRetryDelay = 10.0;    // pause avant un nouvel essai
+constexpr int kMaxAttempts = 3;         // au-delà, la copie reste absente (visible dans le HUD)
+
+constexpr float kFindRadiusVehicle = 6.0f;
+constexpr float kFindRadiusPed = 3.0f;
+constexpr float kVehicleSpawnLift = 0.3f; // la doc VISE conseille de créer un peu au-dessus du sol
+
+// Valeurs essayées pour le paramètre `flags` de GET_CLOSEST_VEHICLE, dont le sens
+// en 1.0.2.1 n'est pas documenté. 0 = aucun filtre ; 70 = valeur usuelle dans
+// les scripts de GTA V. Le journal indique laquelle a fonctionné.
+constexpr std::array<int32_t, 2> kFindFlags{0, 70};
+
+// Un véhicule que je ne conduis plus reste partagé tant que je suis près de lui.
+constexpr double kUnusedShareTime = 120.0;
+constexpr float kUnusedShareDistance = 150.0f;
+
+constexpr double kOwnershipRetry = 1.0;
+constexpr size_t kRecentLines = 6;
+
+Vec3 v(const nv_vec3& p) { return {p.x, p.y, p.z}; }
+nv_vec3 nv(const Vec3& p) { return {p.x, p.y, p.z}; }
+
+std::string hex(uint64_t x)
+{
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "0x%016llX", static_cast<unsigned long long>(x));
+    return buf;
+}
+
+const char* kind_name(int32_t kind) { return kind == NV_KIND_VEHICLE ? "véhicule" : "joueur"; }
+
+} // namespace
+
+Sync::Sync(Game& game, nv_client* client, Logger log) : game_(game), client_(client), logger_(std::move(log)) {}
+
+void Sync::log(const std::string& line)
+{
+    recent_.push_back(line);
+    if (recent_.size() > kRecentLines)
+        recent_.erase(recent_.begin());
+    if (logger_)
+        logger_(line);
+}
+
+void Sync::tick(double dt_s)
+{
+    now_s_ += dt_s;
+    nv_pump(client_);
+    handle_events();
+    if (!game_.ready())
+        return;
+    update_mine(dt_s);
+    update_copies(dt_s);
+}
+
+// ---- événements du serveur ---------------------------------------------------
+
+void Sync::handle_events()
+{
+    nv_event e{};
+    while (nv_poll_event(client_, &e) == 1) {
+        const std::string text(e.text);
+        switch (e.type) {
+        case NV_EV_CONNECTED:
+            my_id_ = e.client_id;
+            log("connecté au serveur, joueur n°" + std::to_string(e.client_id));
+            break;
+        case NV_EV_REFUSED:
+            log("connexion refusée par le serveur : " + text);
+            break;
+        case NV_EV_PLAYER_JOINED:
+            log(text + " a rejoint la partie (n°" + std::to_string(e.client_id) + ")");
+            break;
+        case NV_EV_PLAYER_LEFT:
+            log("le joueur n°" + std::to_string(e.client_id) + " est parti");
+            break;
+        case NV_EV_SPAWNED:
+            if (e.local_ref != 0)
+                log("entité locale " + std::to_string(e.local_ref) + " partagée, id réseau " +
+                    std::to_string(e.net_id));
+            break;
+        case NV_EV_DESPAWNED:
+            if (auto it = copies_.find(e.net_id); it != copies_.end()) {
+                game_.remove(it->second.handle);
+                copies_.erase(it);
+                log("copie " + std::to_string(e.net_id) + " supprimée (retirée par son propriétaire)");
+            }
+            break;
+        case NV_EV_OWNERSHIP_GAINED:
+            if (auto it = copies_.find(e.net_id); it != copies_.end() && it->second.handle.valid()) {
+                Copy& c = it->second;
+                if (c.frozen)
+                    game_.freeze(c.handle, false);
+                owned_[e.local_ref] = Owned{c.kind, c.handle, -2, 0};
+                copies_.erase(it);
+                log("je deviens propriétaire du véhicule " + std::to_string(e.net_id));
+            } else {
+                // Aucune copie locale à reprendre : on rend l'entité plutôt que de la laisser figée.
+                nv_despawn(client_, e.local_ref);
+                log("propriété du " + std::to_string(e.net_id) + " reçue sans copie locale : rendue");
+            }
+            break;
+        case NV_EV_OWNERSHIP_LOST:
+            if (auto it = owned_.find(e.local_ref); it != owned_.end()) {
+                Copy c;
+                c.kind = it->second.kind;
+                c.handle = it->second.handle;
+                c.model = game_.model_of(c.handle);
+                c.phase = Phase::Live;
+                c.since_s = now_s_;
+                copies_[e.net_id] = c;
+                owned_.erase(it);
+                log("le véhicule " + std::to_string(e.net_id) + " est maintenant piloté par un autre joueur");
+            }
+            break;
+        case NV_EV_REJECTED:
+            log("refusé par le serveur : " + text);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+// ---- mes entités ---------------------------------------------------------------
+
+void Sync::update_mine(double dt_s)
+{
+    my_ped_ = game_.my_ped();
+    if (!my_ped_.valid() || my_id_ < 0)
+        return;
+
+    // Mon personnage. Un changement de modèle (changement de personnage) le recrée chez les autres.
+    const uint64_t model = game_.model_of(my_ped_);
+    if (my_ped_ref_ != 0 && model != my_ped_model_) {
+        nv_despawn(client_, my_ped_ref_);
+        my_ped_ref_ = 0;
+    }
+    if (my_ped_ref_ == 0 && model != 0) {
+        my_ped_ref_ = nv_spawn(client_, NV_KIND_PLAYER, model);
+        my_ped_model_ = model;
+        log("mon personnage est partagé (modèle " + hex(model) + ")");
+    }
+    const auto me = game_.read(my_ped_);
+    if (my_ped_ref_ != 0)
+        nv_set_owned(client_, my_ped_ref_, nv(me.pos), nv(me.rot_deg), nv(me.vel));
+
+    // Le véhicule que je conduis.
+    const NativeHandle veh = game_.vehicle_of(my_ped_);
+    driving_ = veh.valid() && game_.ped_in_seat(veh, -1) == my_ped_;
+    if (driving_) {
+        const bool mine = std::any_of(owned_.begin(), owned_.end(), [&](auto& o) { return o.second.handle == veh; });
+        auto copy = std::find_if(copies_.begin(), copies_.end(), [&](auto& c) { return c.second.handle == veh; });
+        if (copy != copies_.end()) {
+            // Je prends le volant de la copie d'un véhicule d'un autre joueur : j'en demande la propriété.
+            Copy& c = copy->second;
+            if (c.ownership_asked_s < 0 || now_s_ - c.ownership_asked_s > kOwnershipRetry) {
+                if (c.ownership_asked_s < 0)
+                    log("je prends le volant du véhicule " + std::to_string(copy->first) + ", demande de propriété");
+                nv_take_ownership(client_, copy->first);
+                c.ownership_asked_s = now_s_;
+            }
+        } else if (!mine) {
+            const uint64_t vmodel = game_.model_of(veh);
+            if (vmodel != 0) {
+                const uint32_t ref = nv_spawn(client_, NV_KIND_VEHICLE, vmodel);
+                owned_[ref] = Owned{NV_KIND_VEHICLE, veh, -2, 0};
+                log("mon véhicule est partagé (modèle " + hex(vmodel) + ")");
+            }
+        }
+    }
+
+    for (auto it = owned_.begin(); it != owned_.end();) {
+        const uint32_t ref = it->first;
+        Owned& o = it->second;
+        if (!game_.exists(o.handle)) {
+            nv_despawn(client_, ref);
+            log("mon véhicule " + std::to_string(ref) + " n'existe plus dans le jeu : retiré");
+            it = owned_.erase(it);
+            continue;
+        }
+        const bool driving_this = driving_ && o.handle == veh;
+        const auto k = game_.read(o.handle);
+        o.unused_s = driving_this ? 0 : o.unused_s + dt_s;
+        if (o.unused_s > kUnusedShareTime && dist(k.pos, me.pos) > kUnusedShareDistance) {
+            nv_despawn(client_, ref);
+            log("mon véhicule " + std::to_string(ref) + " est loin et inutilisé : plus partagé");
+            it = owned_.erase(it);
+            continue;
+        }
+        const int32_t driver = driving_this ? my_id_ : -1;
+        if (driver != o.driver_sent && nv_net_id(client_, ref) != 0) {
+            nv_set_driver(client_, ref, driver);
+            o.driver_sent = driver;
+        }
+        nv_set_owned(client_, ref, nv(k.pos), nv(k.rot_deg), nv(k.vel));
+        ++it;
+    }
+}
+
+// ---- copies des entités des autres ----------------------------------------------
+
+void Sync::set_phase(Copy& c, Phase p) const
+{
+    c.phase = p;
+    c.since_s = now_s_;
+}
+
+bool Sync::spawn_in_progress() const
+{
+    return std::any_of(copies_.begin(), copies_.end(),
+                       [](auto& c) { return c.second.phase == Phase::Create || c.second.phase == Phase::Find; });
+}
+
+bool Sync::handle_in_use(NativeHandle h) const
+{
+    if (h == my_ped_)
+        return true;
+    for (const auto& [_, o] : owned_)
+        if (o.handle == h)
+            return true;
+    for (const auto& [_, c] : copies_)
+        if (c.handle == h)
+            return true;
+    return false;
+}
+
+void Sync::update_copies(double)
+{
+    // Liste des entités distantes, véhicules d'abord : un ped au volant a besoin de sa voiture.
+    std::vector<nv_remote_info> remotes(nv_remote_count(client_));
+    for (uint32_t i = 0; i < remotes.size(); ++i)
+        if (nv_remote_at(client_, i, &remotes[i]) != 1)
+            remotes[i].net_id = 0;
+    std::stable_sort(remotes.begin(), remotes.end(),
+                     [](const nv_remote_info& a, const nv_remote_info& b) { return a.kind > b.kind; });
+
+    std::set<uint32_t> alive;
+    std::map<int32_t, uint32_t> vehicle_driven_by; // id joueur -> véhicule qu'il conduit
+    for (const auto& r : remotes) {
+        if (r.net_id == 0)
+            continue;
+        alive.insert(r.net_id);
+        if (r.kind == NV_KIND_VEHICLE && r.driver >= 0)
+            vehicle_driven_by[r.driver] = r.net_id;
+    }
+
+    // Copies dont l'entité a disparu sans événement (sécurité).
+    for (auto it = copies_.begin(); it != copies_.end();) {
+        if (!alive.count(it->first)) {
+            game_.remove(it->second.handle);
+            it = copies_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    for (const auto& r : remotes) {
+        if (r.net_id == 0)
+            continue;
+        auto [it, created] = copies_.try_emplace(r.net_id);
+        Copy& c = it->second;
+        if (created) {
+            c.kind = r.kind;
+            c.model = r.model;
+            c.since_s = now_s_;
+        }
+        if (c.model == 0)
+            c.model = r.model;
+
+        if (c.phase == Phase::Live && !game_.exists(c.handle)) {
+            log("la copie " + std::to_string(r.net_id) + " a été retirée par le jeu : recréation");
+            c.handle = {};
+            c.seated = false;
+            c.frozen = false;
+            c.attempts = 0;
+            set_phase(c, Phase::LoadModel);
+        }
+
+        nv_command cmd{};
+        Vec3 here{};
+        const bool live = c.phase == Phase::Live;
+        if (live)
+            here = game_.entity(c.handle).coords();
+        const nv_vec3 here_nv = nv(here);
+        if (nv_remote_command(client_, r.net_id, live ? &here_nv : nullptr, &cmd) != 1 || cmd.cmd == NV_CMD_NONE)
+            continue; // aucun état reçu : on ne sait pas encore où la créer
+
+        if (!live) {
+            advance_spawn(r.net_id, c, v(cmd.pos), cmd.rot_deg.z);
+            continue;
+        }
+
+        if (c.kind == NV_KIND_PLAYER) {
+            // Au volant d'un véhicule distant : on l'assoit dans la copie de ce véhicule.
+            NativeHandle seat_in{};
+            if (auto d = vehicle_driven_by.find(r.owner); d != vehicle_driven_by.end())
+                if (auto vc = copies_.find(d->second); vc != copies_.end() && vc->second.phase == Phase::Live)
+                    seat_in = vc->second.handle;
+            if (seat_in.valid()) {
+                if (!c.seated || game_.vehicle_of(c.handle) != seat_in) {
+                    game_.warp_into(c.handle, seat_in, -1);
+                    c.seated = true;
+                }
+                continue; // sa position est celle du véhicule
+            }
+            if (c.seated) {
+                game_.pull_out(c.handle);
+                c.seated = false;
+            }
+            game_.place_ped(c.handle, v(cmd.pos), cmd.rot_deg.z);
+            continue;
+        }
+
+        // Véhicule.
+        if (cmd.cmd == NV_CMD_FREEZE) {
+            if (!c.frozen) {
+                game_.place(c.handle, v(cmd.pos), v(cmd.rot_deg), Vec3{});
+                game_.freeze(c.handle, true);
+                c.frozen = true;
+            }
+            continue;
+        }
+        if (c.frozen) {
+            game_.freeze(c.handle, false);
+            c.frozen = false;
+        }
+        if (cmd.cmd == NV_CMD_SNAP)
+            game_.place(c.handle, v(cmd.pos), v(cmd.rot_deg), v(cmd.vel));
+        else
+            game_.steer(c.handle, v(cmd.rot_deg), v(cmd.vel));
+    }
+}
+
+// Création d'une copie, un pas par tick.
+//
+// Les natives de création de VISE ne rendent pas l'entité : on la cherche
+// ensuite près du point demandé. Pour ne pas confondre deux créations
+// voisines, une seule est en cours à la fois (les autres attendent au
+// chargement du modèle).
+void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
+{
+    const bool vehicle = c.kind == NV_KIND_VEHICLE;
+    const double in_phase = now_s_ - c.since_s;
+    const std::string who = std::string(kind_name(c.kind)) + " " + std::to_string(net_id);
+
+    switch (c.phase) {
+    case Phase::LoadModel:
+        if (vehicle ? !game_.can_create_vehicles() : !game_.can_create_peds()) {
+            log("copie " + who + " impossible : VISE n'offre pas la native de création");
+            set_phase(c, Phase::Failed);
+            c.attempts = kMaxAttempts;
+            return;
+        }
+        game_.request_model(c.model);
+        if (game_.model_loaded(c.model)) {
+            if (!spawn_in_progress())
+                set_phase(c, Phase::Create);
+        } else if (in_phase > kModelTimeout) {
+            log("copie " + who + " : le modèle " + hex(c.model) + " ne se charge pas");
+            set_phase(c, Phase::Failed);
+        }
+        return;
+
+    case Phase::Create: {
+        const Vec3 pos{target.x, target.y, target.z + (vehicle ? kVehicleSpawnLift : 0.0f)};
+        const float heading = yaw_deg * kDegToRad;
+        const auto r = vehicle ? game_.create_vehicle(c.model, pos, heading) : game_.create_ped(c.model, pos, heading);
+        if (r == CreateResult::Accepted) {
+            c.spawn_pos = pos;
+            ++c.attempts;
+            set_phase(c, Phase::Find);
+        } else if (r == CreateResult::Busy && in_phase < kCreateTimeout) {
+            // file du jeu occupée : on redemande au prochain tick
+        } else {
+            log("copie " + who + " : création refusée par le jeu (modèle " + hex(c.model) + ")");
+            set_phase(c, Phase::Failed);
+        }
+        return;
+    }
+
+    case Phase::Find: {
+        NativeHandle found{};
+        int32_t flags = 0;
+        if (vehicle) {
+            flags = kFindFlags[static_cast<size_t>(find_flags_index_) % kFindFlags.size()];
+            found = game_.closest_vehicle(c.spawn_pos, kFindRadiusVehicle, c.model, flags);
+            ++find_flags_index_;
+        } else {
+            found = game_.closest_ped(c.spawn_pos, kFindRadiusPed);
+            if (found.valid() && game_.model_of(found) != c.model)
+                found = {};
+        }
+        if (found.valid() && !handle_in_use(found)) {
+            c.handle = found;
+            game_.adopt(found);
+            if (!vehicle)
+                game_.make_puppet_ped(found);
+            game_.release_model(c.model);
+            set_phase(c, Phase::Live);
+            log("copie " + who + " créée" + (vehicle ? " (recherche flags=" + std::to_string(flags) + ")" : ""));
+        } else if (in_phase > kFindTimeout) {
+            log("copie " + who + " : créée mais introuvable près du point demandé");
+            set_phase(c, Phase::Failed);
+        }
+        return;
+    }
+
+    case Phase::Failed:
+        if (c.attempts < kMaxAttempts && in_phase > kRetryDelay)
+            set_phase(c, Phase::LoadModel);
+        return;
+
+    case Phase::Live:
+        return;
+    }
+}
+
+HudSnapshot Sync::snapshot() const
+{
+    HudSnapshot s;
+    nv_get_status(client_, &s.status);
+    for (const auto& [_, c] : copies_) {
+        if (c.phase == Phase::Live)
+            ++s.copies_live;
+        else if (c.phase == Phase::Failed)
+            ++s.copies_failed;
+        else
+            ++s.copies_pending;
+    }
+    s.driving = driving_;
+    s.recent = recent_;
+    return s;
+}
+
+} // namespace nonovi

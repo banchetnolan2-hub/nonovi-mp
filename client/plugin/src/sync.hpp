@@ -1,0 +1,96 @@
+// Synchronisation des entités entre le jeu et le client réseau (nonovi_client.h).
+//
+// À chaque tick de script :
+//   1. pump() : réseau (réception, envoi) et événements du serveur ;
+//   2. mes entités : mon personnage et le véhicule que je conduis sont lus dans
+//      le jeu et envoyés (je fais autorité sur leur physique) ;
+//   3. copies : chaque entité d'un autre joueur a une copie locale, créée de
+//      façon asynchrone puis pilotée par les commandes du client (vitesse,
+//      recalage, gel).
+#pragma once
+
+#include "game.hpp"
+
+#include <nonovi_client.h>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace nonovi {
+
+// Ce que l'affichage de diagnostic montre, copié à chaque tick.
+struct HudSnapshot {
+    nv_status status{};
+    int copies_live = 0;
+    int copies_pending = 0;
+    int copies_failed = 0;
+    bool driving = false;
+    std::vector<std::string> recent; // derniers messages du journal
+};
+
+class Sync {
+public:
+    using Logger = std::function<void(const std::string&)>;
+
+    // N'appelle aucune native à la construction ni à la destruction : les
+    // natives ne sont permises que dans le tick.
+    Sync(Game& game, nv_client* client, Logger log);
+    Sync(const Sync&) = delete;
+    Sync& operator=(const Sync&) = delete;
+
+    void tick(double dt_s);
+    [[nodiscard]] HudSnapshot snapshot() const;
+
+private:
+    // Étapes de création d'une copie (aucune n'attend : chaque tick avance d'un pas).
+    enum class Phase { LoadModel, Create, Find, Live, Failed };
+
+    struct Copy {
+        int32_t kind = NV_KIND_PLAYER;
+        uint64_t model = 0;
+        Phase phase = Phase::LoadModel;
+        double since_s = 0; // heure d'entrée dans la phase
+        int attempts = 0;   // créations tentées
+        NativeHandle handle{};
+        Vec3 spawn_pos{};
+        bool frozen = false;
+        bool seated = false; // ped copie assis dans une copie de véhicule
+        double ownership_asked_s = -1; // dernière demande de propriété (véhicule)
+    };
+
+    struct Owned {
+        int32_t kind = NV_KIND_VEHICLE;
+        NativeHandle handle{};
+        int32_t driver_sent = -2; // dernier conducteur annoncé (-2 : jamais)
+        double unused_s = 0;      // temps depuis que je ne le conduis plus
+    };
+
+    void handle_events();
+    void update_mine(double dt_s);
+    void update_copies(double dt_s);
+    void advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg);
+    void set_phase(Copy& c, Phase p) const;
+    [[nodiscard]] bool spawn_in_progress() const;
+    [[nodiscard]] bool handle_in_use(NativeHandle h) const;
+    void log(const std::string& line);
+
+    Game& game_;
+    nv_client* client_;
+    Logger logger_;
+    double now_s_ = 0;
+
+    int32_t my_id_ = -1;
+    uint32_t my_ped_ref_ = 0;
+    uint64_t my_ped_model_ = 0;
+    NativeHandle my_ped_{};
+    std::map<uint32_t, Owned> owned_;  // local_ref -> véhicule possédé
+    std::map<uint32_t, Copy> copies_;  // net_id -> copie d'une entité distante
+    int find_flags_index_ = 0;
+    bool driving_ = false;
+    std::vector<std::string> recent_;
+};
+
+} // namespace nonovi
