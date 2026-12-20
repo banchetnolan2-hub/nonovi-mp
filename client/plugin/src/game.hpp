@@ -261,6 +261,22 @@ public:
         (void)inv_.invoke_void(vise::natives::MISC::CLEAR_AREA_OF_PEDS, center, radius, true, false, int32_t{0});
     }
 
+    // Voitures garées : test du 20/12, elles continuaient d'apparaître malgré la
+    // densité 0 par image (206 retirées de près en 2 min 30). Le plafond
+    // persistant (VEHICLE::_SET_VEHICLE_DENSITY_MULTIPLIER_CAP, qui règle les
+    // plafonds « trafic » et « garées », doc VISE ped-spawning-population)
+    // est mis à 0 tant qu'on est invité, puis remis à 1.
+    void set_traffic_cap(float cap) const { (void)vise::game::Population(inv_).set_vehicle_density_cap(cap); }
+
+    // POPULATION::_CLEAR_ALL_AMBIENT_POPULATION_OF_TYPE (i32 type 0..3, doc VISE
+    // ped-spawning-population) : retrait global de chaque type de population
+    // ambiante. Le sens exact des 4 types n'est pas documenté : on demande les 4.
+    void clear_all_ambient_types() const
+    {
+        for (int32_t type = 0; type <= 3; ++type)
+            (void)inv_.invoke_void(vise::natives::POPULATION::_CLEAR_ALL_AMBIENT_POPULATION_OF_TYPE, type);
+    }
+
     // ---- entités du jeu autour du joueur -------------------------------------------
     // PED::GET_PED_NEARBY_VEHICLES (ped, &out) et PED::GET_PED_NEARBY_PEDS
     // (ped, &out, -1) : vérifiées en jeu par VISE (docs/re-deep/

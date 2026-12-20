@@ -53,8 +53,10 @@ joueurs restants le remplace. Le cadre de diagnostic affiche le rôle.
   si le jeu les retire, elles ne sont plus partagées. L'IA de son jeu les
   conduit ; il fait autorité sur leur physique.
 - **Invité** : son jeu ne crée plus de trafic ni de passants (densité 0 à
-  chaque image). Ce qui existait déjà est retiré : le trafic toutes les 2 s, une
-  zone de 400 m vidée par le jeu toutes les 5 s (`CLEAR_AREA`, coupé s'il
+  chaque image, plafond persistant du trafic et des voitures garées à 0 tant
+  qu'il est invité). Ce qui existait déjà est retiré : le trafic toutes les 2 s, une
+  zone de 400 m vidée par le jeu toutes les 5 s (`CLEAR_AREA` et
+  `_CLEAR_ALL_AMBIENT_POPULATION_OF_TYPE`, coupé s'il
   retire une copie), et
   la liste des voitures et piétons autour de lui (`GET_PED_NEARBY_VEHICLES` /
   `GET_PED_NEARBY_PEDS`) sert à retirer ceux du jeu. Ne jamais appeler
