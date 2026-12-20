@@ -8,7 +8,8 @@
 //    son propre véhicule ; l'IA de son jeu les conduit.
 //  - Invité : son jeu ne crée plus de trafic ni de passants (densité 0 à chaque
 //    image). Ce qui existait déjà (voitures garées, passants, trafic restant) est
-//    retiré : un retrait global toutes les 2 s, plus la liste des voitures et
+//    retiré : un retrait global toutes les 2 s, le nettoyage par le jeu d'une
+//    zone de 400 m toutes les 5 s, plus la liste des voitures et
 //    piétons autour de lui (deux fois par seconde, 6 retraits au plus à chaque fois). Il affiche à la place des copies des
 //    véhicules de l'hôte, pilotées comme les autres copies.
 //  - Si l'hôte part, le serveur désigne le plus ancien des joueurs restants, qui
@@ -43,6 +44,8 @@ constexpr double kReadyDelay = 5.0;          // attente après la fin du chargem
 constexpr int kMaxLookupsPerTick = 4;        // recherches de véhicules signalés par tick
 constexpr double kGuestClearPeriod = 2.0;    // retrait global du trafic chez l'invité (s)
 constexpr float kSweepRange = 90.0f;         // l'invité nettoie jusqu'à cette distance
+constexpr float kWideClearRadius = 400.0f;   // grande zone vidée par le jeu (invité)
+constexpr double kWideClearPeriod = 5.0;
 constexpr double kNearbyScanPeriod = 0.5;    // liste des entités autour de moi (s)
 constexpr int kMaxRemovalsPerScan = 6;       // retraits par liste (invité)
 
@@ -228,6 +231,19 @@ void Sync::update_traffic_guest()
     if (!world_ready())
         return;
     const Vec3 me = game_.entity(my_ped_).coords();
+
+    // Test du 20/12 : la liste des entités proches ne porte qu'à 50-66 m, on
+    // voyait donc les voitures et piétons disparaître en s'approchant. Le jeu
+    // vide lui-même une zone de 400 m toutes les 5 s. Mes copies sont des
+    // entités de mission ; si l'une disparaît juste après (update_copies le
+    // signale), ce nettoyage est coupé pour la partie.
+    if (!wide_clear_off_ && now_s_ - wide_clear_s_ >= kWideClearPeriod) {
+        wide_clear_s_ = now_s_;
+        game_.clear_area(me, kWideClearRadius);
+        if (wide_clears_++ == 0)
+            log("monde de l'hôte : nettoyage de la zone autour de moi (400 m) toutes les 5 s");
+    }
+
     if (now_s_ - nearby_scan_s_ >= kNearbyScanPeriod) {
         nearby_scan_s_ = now_s_;
         if (!probe_logged_) {

@@ -250,6 +250,17 @@ public:
     // vérifiée dans docs/natives-verified-1.0.2.1.md de VISE.
     [[nodiscard]] bool screen_visible() const { return inv_.call<bool>(vise::natives::CAMERA::IS_SCREEN_FADED_IN); }
 
+    // Nettoyage d'une grande zone par le jeu lui-même : MISC::CLEAR_AREA (4 cellules,
+    // masque 64 bits) avec le masque « tout » du menu VISE, puis
+    // MISC::CLEAR_AREA_OF_PEDS(pos, r, true, false, 0), appelés comme le fait la
+    // fonction « Clear Area » du menu VISE (trainer.cpp, rayon jusqu'à 500 m).
+    void clear_area(Vec3 center, float radius) const
+    {
+        constexpr uint64_t kClearAreaAllFlagsMask = 0x00000007FF7FDD37ULL; // vise-menu trainer.cpp
+        (void)vise::game::Population(inv_).clear_area(center, radius, kClearAreaAllFlagsMask);
+        (void)inv_.invoke_void(vise::natives::MISC::CLEAR_AREA_OF_PEDS, center, radius, true, false, int32_t{0});
+    }
+
     // ---- entités du jeu autour du joueur -------------------------------------------
     // PED::GET_PED_NEARBY_VEHICLES (ped, &out) et PED::GET_PED_NEARBY_PEDS
     // (ped, &out, -1) : vérifiées en jeu par VISE (docs/re-deep/
