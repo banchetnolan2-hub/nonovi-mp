@@ -74,6 +74,8 @@ typedef struct nv_remote_info {
     float health;   /* personnage : santé de 0 à 1 */
     int32_t dead;   /* personnage : 1 s'il est mort chez son propriétaire */
     uint32_t outfit_count; /* personnage : éléments de sa tenue (0 : inconnue), voir nv_remote_outfit */
+    uint32_t passenger_of; /* personnage passager : id réseau du véhicule, 0 sinon */
+    int32_t passenger_seat; /* et sa place (0 = premier passager) */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -128,6 +130,8 @@ void nv_set_health(nv_client *c, uint32_t local_ref, float health, int32_t dead)
  * kit dans les 32 bits bas, variante dans les hauts ; 64 au plus). Envoyé
  * seulement s'ils changent. */
 void nv_set_outfit(nv_client *c, uint32_t local_ref, const uint64_t *items, uint32_t n);
+/* Personnage possédé : passager du véhicule d'id réseau vehicle (0 : aucun), place seat (0 = premier passager). */
+void nv_set_passenger(nv_client *c, uint32_t local_ref, uint32_t vehicle, int32_t seat);
 /* Tenue du personnage distant : copie au plus cap éléments dans out, renvoie leur nombre. */
 uint32_t nv_remote_outfit(nv_client *c, uint32_t net_id, uint64_t *out, uint32_t cap);
 /* Coup porté à la copie du personnage distant net_id (points de vie perdus chez nous). */

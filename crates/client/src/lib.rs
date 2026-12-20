@@ -19,6 +19,8 @@ pub const LINK_LOST_US: u64 = 5_000_000;
 /// Un écart plus grand entre deux appels à `tick` veut dire que le jeu était
 /// en pause (chargement, fenêtre en arrière-plan) : ce n'est pas la faute du réseau.
 const PAUSE_US: u64 = 1_000_000;
+/// Avance maximale des copies de véhicules (voir `Client::vehicle_lead_us`).
+pub const VEHICLE_LEAD_MAX_US: u64 = 250_000;
 
 /// Identifiants retirés dont on se souvient (≈ 2 h de trafic renouvelé en ville).
 const MAX_TOMBSTONES: usize = 16_384;
@@ -125,6 +127,8 @@ pub struct Client {
     late_states: u16,
     /// Datagrammes impossibles à encoder (trop gros) : doit rester à 0.
     pub packets_too_big: u32,
+    /// Véhicules montés « au présent » (voir `vehicle_lead_us`). Vrai par défaut.
+    pub vehicle_lead: bool,
     unreliable_out: Vec<Message>,
     /// Entités retirées avant que le serveur ait donné leur identifiant :
     /// on les retire dès que l'identifiant arrive.
@@ -175,6 +179,7 @@ impl Client {
             counters: Counters::default(),
             late_states: 0,
             packets_too_big: 0,
+            vehicle_lead: true,
             unreliable_out: Vec::new(),
             despawn_pending: HashSet::new(),
             tombstones: HashSet::new(),
@@ -312,6 +317,20 @@ impl Client {
     }
 
     /// Heure serveur à laquelle on affiche les copies distantes.
+    /// Avance donnée aux copies de véhicules : on les montre là où leur
+    /// propriétaire les a **maintenant**, et non là où ils étaient il y a un
+    /// délai d'interpolation (100 à 200 ms sur Internet, vu en jeu le 20/12 :
+    /// « les voitures lag, on ne les voit pas en même temps »). Les copies de
+    /// personnages restent interpolées (pas d'extrapolation pour un piéton qui
+    /// change de direction à tout instant).
+    pub fn vehicle_lead_us(&self) -> u64 {
+        if self.vehicle_lead {
+            self.jitter.delay_us().min(VEHICLE_LEAD_MAX_US)
+        } else {
+            0
+        }
+    }
+
     pub fn render_time(&self, local_us: u64) -> u64 {
         self.clock.server_now(local_us).saturating_sub(self.jitter.delay_us())
     }
@@ -478,8 +497,14 @@ impl Client {
     ) -> Option<(Command, Sample)> {
         let t = self.render_time(local_us);
         let r = self.remotes.get(&net_id)?;
-        let target = r.buffer.sample(t)?;
+        let mut target = r.buffer.sample(t)?;
         let cfg = if r.kind.is_vehicle() { CorrectionConfig::VEHICLE } else { CorrectionConfig::PLAYER };
+        if r.kind.is_vehicle() && !matches!(target.mode, Mode::Stale { .. }) {
+            let lead_s = self.vehicle_lead_us() as f32 / 1e6;
+            for i in 0..3 {
+                target.pos[i] += target.vel[i] * lead_s;
+            }
+        }
         if let Some(l) = local_pos {
             self.counters.max_error_m = self.counters.max_error_m.max(dist(l, target.pos));
         }

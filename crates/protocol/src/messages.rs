@@ -83,6 +83,10 @@ pub struct VehicleInfo {
     /// jeu (u64 : kit dans les 32 bits bas, variante dans les 32 bits hauts),
     /// au plus `MAX_OUTFIT_ITEMS`. Vide : inconnus.
     pub outfit: Vec<u64>,
+    /// Personnage : véhicule où il est assis comme passager (son identifiant
+    /// réseau) et la place (0 = premier passager). Le conducteur, lui, est
+    /// déjà dans `seats` du véhicule.
+    pub passenger_of: Option<(NetId, u8)>,
 }
 
 /// Nombre maximal d'éléments de tenue transmis (une tenue complète en compte ~40).
