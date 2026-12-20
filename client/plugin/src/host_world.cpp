@@ -107,6 +107,8 @@ void Sync::update_role()
         r = st.host_id == st.client_id ? Role::Host : Role::Guest;
     if (r == role_)
         return;
+    if (role_ == Role::Guest)
+        game_.set_traffic_cap(1.0f); // le jeu reprend son trafic normal
     role_ = r;
     if (r == Role::Host) {
         log("je suis l'hôte : mon trafic est partagé avec les autres");
@@ -218,6 +220,7 @@ void Sync::update_traffic_host()
 void Sync::update_traffic_guest()
 {
     candidates_.clear();
+    game_.set_traffic_cap(0.0f);
     game_.suppress_traffic_this_frame();
     game_.suppress_peds_this_frame();
 
@@ -242,6 +245,7 @@ void Sync::update_traffic_guest()
     if (!wide_clear_off_ && now_s_ - wide_clear_s_ >= kWideClearPeriod) {
         wide_clear_s_ = now_s_;
         game_.clear_area(me, kWideClearRadius);
+        game_.clear_all_ambient_types();
         if (wide_clears_++ == 0)
             log("monde de l'hôte : nettoyage de la zone autour de moi (400 m) toutes les 5 s");
     }
