@@ -69,8 +69,21 @@ void Sync::log(const std::string& line)
 void Sync::tick(double dt_s)
 {
     now_s_ += dt_s;
+    // Diagnostic : un trou entre deux ticks (horloge réelle, le dt de VISE peut
+    // être borné) veut dire que rien n'a été envoyé au serveur pendant ce temps.
+    const auto wall = std::chrono::steady_clock::now();
+    if (last_wall_.time_since_epoch().count() != 0) {
+        const double gap = std::chrono::duration<double>(wall - last_wall_).count();
+        if (gap > 2.0) {
+            char line[96];
+            std::snprintf(line, sizeof line, "le jeu était en pause ou figé pendant %.0f s", gap);
+            log(line);
+        }
+    }
+    last_wall_ = wall;
     nv_pump(client_);
     handle_events();
+    log_status();
     if (!game_.ready())
         return;
     update_mine(dt_s);
@@ -81,6 +94,25 @@ void Sync::tick(double dt_s)
         update_traffic_guest();
     update_copies(dt_s);
     update_play();
+}
+
+// Toutes les 30 s, une ligne d'état dans le journal : de quoi comprendre après
+// coup ce qui s'est passé pendant une partie, sans déranger personne.
+void Sync::log_status()
+{
+    if (now_s_ - status_logged_s_ < 30.0)
+        return;
+    status_logged_s_ = now_s_;
+    nv_status st{};
+    nv_get_status(client_, &st);
+    char line[200];
+    std::snprintf(line, sizeof line,
+                  "état : %s, ping %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, recalages %u, "
+                  "erreurs réseau %llu, internes %llu",
+                  st.connected ? "connecté" : "non connecté", st.rtt_ms, st.owned, st.remotes, copies_.size(),
+                  st.stale, st.snaps, static_cast<unsigned long long>(st.io_errors),
+                  static_cast<unsigned long long>(st.internal_errors));
+    log(line);
 }
 
 // ---- événements du serveur ---------------------------------------------------
@@ -97,6 +129,26 @@ void Sync::handle_events()
             break;
         case NV_EV_REFUSED:
             log("connexion refusée par le serveur : " + text);
+            break;
+        case NV_EV_DISCONNECTED:
+            // Vu en jeu (20/12) : le serveur avait expulsé l'hôte, dont le jeu
+            // continuait seul sans le savoir. La bibliothèque se reconnecte
+            // seule ; ici on oublie tout ce qui était partagé ou copié, et
+            // update_mine / le monde de l'hôte repartagent dès la reconnexion.
+            log("plus de réponse du serveur : reconnexion (tout sera repartagé)");
+            for (auto& [ref, o] : owned_)
+                game_.remove(o.puppet_driver); // mes voitures restent dans le jeu
+            owned_.clear();
+            for (auto& [id, c] : copies_)
+                drop(c);
+            copies_.clear();
+            candidates_.clear();
+            player_pos_.clear();
+            my_id_ = -1;
+            my_ped_ref_ = 0;
+            my_ped_model_ = 0;
+            driving_ = false;
+            world_applied_logged_ = false;
             break;
         case NV_EV_PLAYER_JOINED:
             log(text + " a rejoint la partie (n°" + std::to_string(e.client_id) + ")");

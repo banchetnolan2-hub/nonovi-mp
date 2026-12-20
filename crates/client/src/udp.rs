@@ -15,6 +15,8 @@ pub struct UdpClient {
     pub client: Client,
     /// Erreurs d'envoi ou de réception depuis le démarrage (diagnostic).
     pub io_errors: u64,
+    /// Reconnexions automatiques après une session perdue.
+    pub reconnects: u32,
 }
 
 impl UdpClient {
@@ -26,7 +28,14 @@ impl UdpClient {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "adresse du serveur introuvable"))?;
         let socket = UdpSocket::bind(("0.0.0.0", 0))?;
         socket.set_nonblocking(true)?;
-        Ok(Self { socket, server, start: Instant::now(), client: Client::new(name, password), io_errors: 0 })
+        Ok(Self {
+            socket,
+            server,
+            start: Instant::now(),
+            client: Client::new(name, password),
+            io_errors: 0,
+            reconnects: 0,
+        })
     }
 
     /// Microsecondes depuis la création : l'horloge locale du client.
@@ -55,6 +64,20 @@ impl UdpClient {
             }
         }
         let now = self.now_us();
+        if self.client.link_lost(now) {
+            // Session perdue (vu en jeu : le serveur avait expulsé l'hôte, qui
+            // continuait à jouer seul sans le savoir). Nouveau socket, donc
+            // nouveau port : le serveur voit une nouvelle connexion, et
+            // remplace l'ancienne session muette du même nom.
+            match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_nonblocking(true).map(|_| s)) {
+                Ok(s) => {
+                    self.socket = s;
+                    self.client = self.client.fresh_session();
+                    self.reconnects += 1;
+                }
+                Err(_) => self.io_errors += 1,
+            }
+        }
         for bytes in self.client.tick(now) {
             if self.socket.send_to(&bytes, self.server).is_err() {
                 self.io_errors += 1;

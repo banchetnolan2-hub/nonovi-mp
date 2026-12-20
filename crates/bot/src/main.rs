@@ -220,6 +220,19 @@ fn main() -> std::io::Result<()> {
                 }
             }
             b.client.step_puppets(local_us, frame.as_secs_f32());
+            if b.client.link_lost(local_us) {
+                // Session perdue : nouveau port, nouvelle session, tout est repartagé.
+                if let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_nonblocking(true).map(|_| s)) {
+                    tracing::warn!("{} : plus de réponse du serveur, reconnexion", b.client.name);
+                    b.socket = sock;
+                    b.client = b.client.fresh_session();
+                    b.vehicle = None;
+                    b.player = None;
+                    b.driver_sent = false;
+                    b.traffic.clear();
+                    b.delayed.clear();
+                }
+            }
             for bytes in b.client.tick(local_us) {
                 if !rng.gen_bool(args.loss) {
                     b.delayed.push_back((now + latency, false, bytes));

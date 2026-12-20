@@ -31,7 +31,7 @@ impl Default for Config {
             max_players: 16,
             send_rate_hz: 30,
             near_distance_m: 300.0,
-            timeout_us: 10_000_000,
+            timeout_us: 20_000_000,
             max_entities_per_client: 32,
             orphan_timeout_us: 300_000_000,
             max_ambient: 48,
@@ -45,6 +45,9 @@ pub type Outgoing = (SocketAddr, Vec<u8>);
 const FAR_DIVIDER: u64 = 6;
 const RELIABLE_PER_PACKET: usize = 16;
 const EVENT_LOG: usize = 200;
+/// Une session muette depuis plus longtemps est remplacée par une nouvelle
+/// connexion du même joueur (le client se déclare perdu au bout de 5 s).
+const REPLACE_SILENT_US: u64 = 3_000_000;
 /// Plus gros coup transmis (points de vie). Au-delà, c'est un bug de client, pas un tir.
 const MAX_HIT: f32 = 400.0;
 
@@ -163,6 +166,22 @@ impl Server {
                 _ => None,
             });
             let Some((protocol, name, password)) = hello else { return Vec::new() };
+            // Reconnexion : le même joueur revient depuis un autre port alors que
+            // son ancienne session est muette. On remplace l'ancienne au lieu de
+            // refuser le nom (sinon il attendrait l'expiration complète).
+            if protocol == PROTOCOL_VERSION && password == self.cfg.password {
+                let stale = self
+                    .clients
+                    .values()
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(name.trim())
+                            && now_us.saturating_sub(c.last_heard_us) > REPLACE_SILENT_US
+                    })
+                    .map(|c| c.addr);
+                if let Some(old) = stale {
+                    self.drop_client(old, "reconnecté depuis une autre adresse", now_us);
+                }
+            }
             if let Some(reason) = self.check_hello(protocol, &name, &password) {
                 return self.refuse(from, reason, now_us);
             }

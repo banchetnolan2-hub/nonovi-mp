@@ -36,6 +36,9 @@ struct Sim {
     queue: BinaryHeap<Reverse<InFlight>>,
     order: u64,
     next_server_tick: u64,
+    /// Client dont les envois n'arrivent plus au serveur (jeu figé, réseau coupé).
+    mute: Option<usize>,
+    reconnects: u32,
 }
 
 impl Sim {
@@ -49,6 +52,8 @@ impl Sim {
             queue: BinaryHeap::new(),
             order: 0,
             next_server_tick: 0,
+            mute: None,
+            reconnects: 0,
         }
     }
 
@@ -97,14 +102,23 @@ impl Sim {
                 let t = self.now as f64 / 1e6;
                 let mut out = Vec::new();
                 for (i, (addr, c)) in self.clients.iter_mut().enumerate() {
+                    if c.link_lost(self.now) {
+                        // Comme UdpClient : nouveau port, nouvelle session.
+                        self.reconnects += 1;
+                        *addr = format!("10.0.{}.{}:50000", 2 + self.reconnects, i + 1).parse().unwrap();
+                        *c = c.fresh_session();
+                    }
                     drive(i, c, t);
                     c.step_puppets(self.now, FRAME_US as f32 / 1e6);
                     for b in c.tick(self.now) {
                         out.push((*addr, b));
                     }
                 }
+                let muted = self.mute.map(|i| self.clients[i].0);
                 for (from, b) in out {
-                    self.send(from, server, b);
+                    if Some(from) != muted {
+                        self.send(from, server, b);
+                    }
                 }
             }
             self.now += STEP_US;
@@ -623,4 +637,55 @@ fn traffic_goes_to_guest_and_back_on_lossy_link() {
         let e = dist(s.pos, ring(k).at(t as f64 / 1e6).0);
         assert!(e < 3.0, "voiture {n} : écart {e:.2} m après le retour");
     }
+}
+
+/// Vu en jeu (20/12) : l'hôte n'a plus rien envoyé pendant plus de 10 s (délai de l'époque), le
+/// serveur l'a expulsé et donné l'hôte à l'invité, mais le jeu de l'hôte
+/// continuait seul sans le savoir : plus rien n'était synchronisé. Désormais
+/// son client s'aperçoit du silence, se reconnecte, et tout repart.
+#[test]
+fn expelled_host_reconnects_and_everything_resyncs() {
+    let mut sim = Sim::new(Link { latency_us: 30_000, jitter_us: 10_000, loss: 0.02 }, 11);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let me = Circle { center: [0.0, 0.0, 30.0], radius: 30.0, speed: 15.0 };
+    let you = Circle { center: [5.0, 5.0, 30.0], radius: 25.0, speed: 12.0 };
+    // Chaque joueur (re)partage son personnage quand il n'en a pas : c'est ce que
+    // fait le plugin après l'événement Disconnected.
+    let mut drive = |i: usize, c: &mut Client, t: f64| {
+        if !c.is_connected() {
+            return;
+        }
+        if c.owned.is_empty() {
+            c.spawn(EntityKind::Player, 1);
+        }
+        let (p, r, v) = if i == 0 { me.at(t) } else { you.at(t) };
+        let refs: Vec<u32> = c.owned.keys().copied().collect();
+        for local in refs {
+            c.set_owned_state(local, p, r, v);
+        }
+    };
+    sim.run(2_000_000, &mut drive);
+    assert!(sim.clients[0].1.is_host());
+    // Le jeu d'Alice n'envoie plus rien pendant 22 s : le serveur l'expulse (20 s).
+    sim.mute = Some(0);
+    sim.run(22_000_000, &mut drive);
+    sim.mute = None;
+    sim.run(8_000_000, &mut drive);
+    assert!(sim.reconnects >= 1, "Alice s'est reconnectée");
+    assert!(sim.clients[0].1.events.iter().any(|e| matches!(e, Event::Disconnected)), "le jeu est prévenu");
+    let (alice, bob) = (&sim.clients[0].1, &sim.clients[1].1);
+    assert!(alice.is_connected() && bob.is_connected());
+    assert_eq!(sim.server.player_count(), 2, "pas de session fantôme");
+    // Chacun voit exactement l'autre, au bon endroit.
+    let a_net = alice.owned.values().flatten().copied().next().expect("Alice repartagée");
+    let b_net = bob.owned.values().flatten().copied().next().unwrap();
+    assert_eq!(bob.remotes.keys().copied().collect::<Vec<_>>(), vec![a_net], "Bob ne voit que le nouvel Alice");
+    assert_eq!(alice.remotes.keys().copied().collect::<Vec<_>>(), vec![b_net]);
+    let t = bob.render_time(sim.now);
+    let e = dist(bob.remotes[&a_net].buffer.sample(t).unwrap().pos, me.at(t as f64 / 1e6).0);
+    assert!(e < 1.5, "Bob voit Alice à {e:.2} m");
+    assert_eq!(alice.host, bob.host, "les deux sont d'accord sur l'hôte");
 }
