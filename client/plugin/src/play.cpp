@@ -31,6 +31,10 @@ namespace {
 constexpr float kTakeRange = 20.0f;
 constexpr float kTakeMargin = 5.0f;
 constexpr float kReturnRange = 60.0f;
+// Monde permanent : une voiture du trafic restée sans propriétaire (son
+// joueur est parti) est reprise par le joueur le plus proche, à moins de
+// kOrphanTakeRange. Plus loin, elle reste figée dans le monde partagé.
+constexpr float kOrphanTakeRange = 150.0f;
 constexpr double kOwnershipAskPeriod = 1.0;
 
 constexpr double kWorldPeriod = 5.0;    // envoi de l'heure et de la météo (hôte)
@@ -524,12 +528,24 @@ void Sync::update_proximity_ownership()
     const float kFar = std::numeric_limits<float>::max();
 
     for (auto& [net_id, c] : copies_) {
-        if (c.kind != NV_KIND_AMBIENT || c.phase != Phase::Live || c.owner < 0 || c.owner == my_id_)
+        if (c.kind != NV_KIND_AMBIENT || c.phase != Phase::Live || c.owner == my_id_)
             continue;
         if (c.ownership_asked_s >= 0 && now_s_ - c.ownership_asked_s < kOwnershipAskPeriod)
             continue;
         const Vec3 car = game_.entity(c.handle).coords();
         const float d_me = dist(car, me);
+        if (c.owner < 0) {
+            // Sans propriétaire : le plus proche des joueurs la reprend.
+            bool closest = d_me < kOrphanTakeRange;
+            for (const auto& [id, pos] : player_pos_)
+                if (id != my_id_ && dist(car, pos) < d_me)
+                    closest = false;
+            if (closest) {
+                nv_take_ownership(client_, net_id);
+                c.ownership_asked_s = now_s_;
+            }
+            continue;
+        }
         auto op = player_pos_.find(c.owner);
         const float d_owner = op != player_pos_.end() ? dist(car, op->second) : kFar;
         const bool closer = d_me < kTakeRange && d_me + kTakeMargin < d_owner;

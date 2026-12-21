@@ -24,6 +24,15 @@ pub struct Config {
     pub max_ambient: usize,
     /// Passants de l'hôte partagés au plus.
     pub max_ambient_peds: usize,
+    /// Monde permanent : une voiture du trafic sans propriétaire (tous les
+    /// joueurs proches partis) reste dans le monde partagé ce temps-là, pour
+    /// les joueurs qui reviennent.
+    pub ambient_keep_us: u64,
+    /// Quand son propriétaire part, une voiture du trafic va au nouvel hôte
+    /// seulement s'il est à moins de cette distance ; sinon elle attend, sans
+    /// propriétaire, qu'un joueur s'en approche (son jeu ne pourrait pas
+    /// simuler une voiture à l'autre bout de la carte).
+    pub handover_distance_m: f32,
 }
 
 impl Default for Config {
@@ -38,6 +47,8 @@ impl Default for Config {
             orphan_timeout_us: 300_000_000,
             max_ambient: 56,
             max_ambient_peds: 24,
+            ambient_keep_us: 30 * 60 * 1_000_000,
+            handover_distance_m: 300.0,
         }
     }
 }
@@ -331,7 +342,9 @@ impl Server {
                         (self.cfg.max_ambient_peds, "passants")
                     };
                     let n = self.entities.values().filter(|e| e.kind == kind).count();
-                    if n >= max {
+                    // Plein : la voiture sans propriétaire la plus loin de tous
+                    // les joueurs laisse sa place (monde permanent).
+                    if n >= max && !self.evict_farthest_orphan(kind, now_us) {
                         return self.reject(from, format!("trop de {what} ({n})"), now_us);
                     }
                 } else {
@@ -527,19 +540,33 @@ impl Server {
         let mut orphaned = Vec::new();
         let mut migrated = Vec::new();
         let mut seats_changed = Vec::new();
+        let heir = self.host;
+        let heir_pos = heir.and_then(|h| self.player_pos(h));
+        let reach2 = self.cfg.handover_distance_m * self.cfg.handover_distance_m;
         for (&net_id, e) in self.entities.iter_mut() {
             if e.owner == Some(id) {
+                // Position du nouvel hôte inconnue : on garde l'ancienne règle (il reprend tout).
+                let near_heir = match (heir_pos, e.last_state) {
+                    (Some(p), Some(s)) => dist2(p, s.pos) <= reach2,
+                    _ => true,
+                };
                 if e.kind == EntityKind::Player {
                     despawned.push(net_id);
                 } else if e.kind.is_ambient() {
-                    match new_host.flatten() {
+                    match heir.filter(|_| near_heir) {
                         Some(h) => {
                             e.owner = Some(h);
                             e.last_state = None;
                             e.fresh.clear();
                             migrated.push((net_id, h));
                         }
-                        None => despawned.push(net_id),
+                        // Monde permanent : la voiture reste, figée, pour qui reviendra.
+                        None if e.kind == EntityKind::Ambient => {
+                            e.owner = None;
+                            e.orphaned_since_us = Some(now_us);
+                            orphaned.push(net_id);
+                        }
+                        None => despawned.push(net_id), // un passant figé n'a pas de sens
                     }
                 } else {
                     // Le véhicule reste dans le monde, figé, jusqu'à ce qu'un autre joueur le prenne.
@@ -575,6 +602,29 @@ impl Server {
         self.log(now_us, format!("{} (#{id}) parti ({why}), {} véhicule(s) sans propriétaire", c.name, orphaned.len()));
     }
 
+    /// Fait de la place pour une nouvelle entité du monde de l'hôte : retire
+    /// celle sans propriétaire la plus loin de tous les joueurs. Faux s'il n'y
+    /// en a aucune.
+    fn evict_farthest_orphan(&mut self, kind: EntityKind, now_us: u64) -> bool {
+        let players: Vec<[f32; 3]> = self.clients.values().filter_map(|c| self.player_pos(c.id)).collect();
+        let nearest = |p: [f32; 3]| players.iter().map(|q| dist2(p, *q)).fold(f32::INFINITY, f32::min);
+        let victim = self
+            .entities
+            .iter()
+            .filter(|(_, e)| e.kind == kind && e.owner.is_none())
+            .max_by(|(_, a), (_, b)| {
+                let da = a.last_state.map_or(f32::INFINITY, |s| nearest(s.pos));
+                let db = b.last_state.map_or(f32::INFINITY, |s| nearest(s.pos));
+                da.total_cmp(&db)
+            })
+            .map(|(&id, _)| id);
+        let Some(net_id) = victim else { return false };
+        self.entities.remove(&net_id);
+        self.broadcast_reliable(Message::Despawned { net_id }, None);
+        self.log(now_us, format!("véhicule {net_id} sans propriétaire retiré pour faire de la place"));
+        true
+    }
+
     /// Position du personnage d'un joueur, pour le tri par distance.
     fn player_pos(&self, id: ClientId) -> Option<[f32; 3]> {
         self.entities
@@ -602,7 +652,11 @@ impl Server {
         let expired: Vec<NetId> = self
             .entities
             .iter()
-            .filter(|(_, e)| e.orphaned_since_us.is_some_and(|t| now_us.saturating_sub(t) > self.cfg.orphan_timeout_us))
+            .filter(|(_, e)| {
+                let keep =
+                    if e.kind == EntityKind::Ambient { self.cfg.ambient_keep_us } else { self.cfg.orphan_timeout_us };
+                e.orphaned_since_us.is_some_and(|t| now_us.saturating_sub(t) > keep)
+            })
             .map(|(&id, _)| id)
             .collect();
         for net_id in expired {
@@ -684,6 +738,11 @@ impl Server {
         self.entities.len()
     }
 
+    /// Change le nombre maximal de voitures du trafic (tests).
+    pub fn set_max_ambient(&mut self, n: usize) {
+        self.cfg.max_ambient = n;
+    }
+
     /// Hôte actuel de la session.
     pub fn host(&self) -> Option<ClientId> {
         self.host
@@ -693,4 +752,8 @@ impl Server {
     pub fn owner_of(&self, net_id: NetId) -> Option<Option<ClientId>> {
         self.entities.get(&net_id).map(|e| e.owner)
     }
+}
+
+fn dist2(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
 }
