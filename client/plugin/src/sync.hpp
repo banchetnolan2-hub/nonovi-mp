@@ -146,6 +146,7 @@ private:
         double unused_s = 0;      // temps depuis que je ne le conduis plus
         bool driver_model_sent = false; // trafic (hôte) : modèle du conducteur annoncé
         NativeHandle puppet_driver{};    // conducteur gardé d'une copie devenue mienne
+        uint32_t act_sent = 0;           // passant (hôte) : gestes déjà annoncés
     };
 
     // Monde de l'hôte (host_world.cpp).

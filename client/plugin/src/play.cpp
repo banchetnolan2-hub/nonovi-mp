@@ -242,6 +242,7 @@ void Sync::update_ped_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, co
         game_.show(c.handle);
         c.shown_s = now_s_;
     }
+    replay_actions(c); // renversé chez l'hôte : tombe aussi ici
     walk_copy(c, cmd, game_.entity(c.handle).coords(), vec(cmd.pos));
 }
 

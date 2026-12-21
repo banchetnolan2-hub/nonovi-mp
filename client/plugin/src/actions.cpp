@@ -25,6 +25,9 @@
 //                  poing précis (TASK_PUT_PED_DIRECTLY_INTO_MELEE n'est pas
 //                  essayée en jeu d'après la doc VISE). Seulement noté au journal.
 //
+//   Passants de l'hôte : seule la chute est annoncée (lue deux fois par
+//   seconde dans host_world.cpp), et rejouée de la même façon.
+//
 // Pendant un geste rejoué, la marche de la copie (play.cpp) ne relance pas sa
 // consigne, sinon elle couperait le saut ou l'escalade.
 #include "sync.hpp"
@@ -117,7 +120,7 @@ void Sync::replay_actions(Copy& c)
         c.shots_pending = 0;
         return;
     }
-    const std::string who = "joueur n°" + std::to_string(c.owner);
+    const std::string who = c.kind == NV_KIND_PLAYER ? "joueur n°" + std::to_string(c.owner) : "passant";
     if (c.act_new & NV_ACT_JUMP) {
         game_.jump(c.handle);
         c.act_until_s = std::max(c.act_until_s, now_s_ + kJumpTime);

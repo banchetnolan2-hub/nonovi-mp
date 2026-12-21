@@ -390,6 +390,11 @@ public:
         return a;
     }
 
+    [[nodiscard]] bool is_ragdoll(NativeHandle ped) const
+    {
+        return ped.valid() && inv_.try_call<bool>(vise::natives::PED::IS_PED_RAGDOLL, ped).value_or(false);
+    }
+
     // Direction de la caméra de jeu en degrés : x = inclinaison, z = cap
     // (CAMERA::GET_GAMEPLAY_CAM_ROT, ordre 2, renvoie des radians en 1.0.2.1 :
     // natives-verified-1.0.2.1.md et vise_game.hpp).
