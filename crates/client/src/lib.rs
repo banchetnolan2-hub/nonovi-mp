@@ -565,10 +565,25 @@ impl Client {
         let mut target = r.buffer.sample(t)?;
         let cfg = if r.kind.is_vehicle() { CorrectionConfig::VEHICLE } else { CorrectionConfig::PLAYER };
         if r.kind.is_vehicle() && !matches!(target.mode, Mode::Stale { .. }) {
+            // Avance le long du virage en cours, pas en ligne droite (idée de
+            // VI-MP : « predicted along its bend ») : en courbe, la ligne droite
+            // mettait la copie à l'extérieur du virage.
             let lead_s = self.vehicle_lead_us() as f32 / 1e6;
-            for i in 0..3 {
-                target.pos[i] += target.vel[i] * lead_s;
+            let w = r.buffer.turn_rate();
+            let (vx, vy) = (target.vel[0], target.vel[1]);
+            let a = w * lead_s;
+            if a.abs() > 1e-3 {
+                let (s, c) = a.sin_cos();
+                target.pos[0] += (s * vx - (1.0 - c) * vy) / w;
+                target.pos[1] += ((1.0 - c) * vx + s * vy) / w;
+                target.vel[0] = c * vx - s * vy;
+                target.vel[1] = s * vx + c * vy;
+                target.rot[2] += a.to_degrees();
+            } else {
+                target.pos[0] += vx * lead_s;
+                target.pos[1] += vy * lead_s;
             }
+            target.pos[2] += target.vel[2] * lead_s;
         }
         if let Some(l) = local_pos {
             self.counters.max_error_m = self.counters.max_error_m.max(dist(l, target.pos));
@@ -652,7 +667,17 @@ impl Client {
             }
             let interval = 1_000_000 / u64::from(self.send_rate_hz.max(1));
             if local_us.saturating_sub(self.last_state_sent_us) >= interval {
-                self.last_state_sent_us = local_us;
+                // Envois à rythme fixe en moyenne : l'heure prévue avance d'un
+                // intervalle (pas « maintenant »), sinon, avec des images de
+                // 27 à 30 ms (jeu à 33-37 images/s), un état partait une image
+                // sur deux, soit ~18 par seconde au lieu de 30 (constat de
+                // VI-MP, docs/SYNC-V2.md : « poses every 62 ms instead of 50 »).
+                // Après une pause, on repart de maintenant (pas de rafale).
+                self.last_state_sent_us = if local_us - self.last_state_sent_us < 2 * interval {
+                    self.last_state_sent_us + interval
+                } else {
+                    local_us
+                };
                 let now = self.clock.server_now(local_us);
                 for (r, pose) in &self.owned_states {
                     let Some(Some(net_id)) = self.owned.get(r) else { continue };
