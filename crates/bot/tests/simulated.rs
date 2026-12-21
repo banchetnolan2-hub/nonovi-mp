@@ -1289,3 +1289,51 @@ fn waypoint_reaches_the_other_player_and_loss_is_measured() {
     assert!((3.0..=20.0).contains(&loss), "perte mesurée {loss:.1} % pour 10 % sur le lien");
     assert!(hz > 15.0, "cadence de réception {hz:.1} paquets/s");
 }
+
+/// Audit de désynchronisation (étape 0) : le jeu de B mesure son monde et
+/// l'envoie toutes les 2 s ; le client y ajoute l'écart de ses copies. Le
+/// serveur le garde pour la page de diagnostic, et le datagramme de séquence
+/// 0 ne fausse pas la mesure de la perte.
+#[test]
+fn sync_audit_reaches_the_diagnostics_page() {
+    let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.0 }, 21);
+    sim.add("alice", "");
+    let b = sim.add("bob", "");
+    let mut veh = None;
+    let mut next_audit = 0.0;
+    sim.run(9_000_000, &mut |i, c, t| {
+        if i == 0 {
+            if veh.is_none() && c.is_connected() {
+                veh = Some(c.spawn(EntityKind::Vehicle, 0xdead_beef));
+            }
+            if let Some(r) = veh {
+                let (p, rot, v) = circle(0).at(t);
+                c.set_owned_state(r, p, rot, v);
+            }
+        } else if c.is_connected() && t >= next_audit {
+            next_audit = t + 2.0;
+            c.send_audit(SyncAudit {
+                game_vehicles: 12,
+                private_vehicles: 3,
+                game_peds: 20,
+                private_peds: 9,
+                failed_models: vec![0xbad],
+                create_failed: 1,
+                spawn: SpawnProbe { mode: SpawnProbe::MODE_BLOCK_PEDS, ped_blocked: 4, ..Default::default() },
+                ..Default::default()
+            });
+        }
+    });
+    let d = sim.server.diagnostics(sim.now);
+    let bob = d.clients.iter().find(|c| c.name == "bob").expect("bob connecté");
+    let a = bob.audit.as_ref().expect("audit reçu par le serveur");
+    assert_eq!((a.game_vehicles, a.private_vehicles, a.private_peds), (12, 3, 9));
+    assert_eq!(a.failed_models, vec![0xbad]);
+    assert_eq!(bob.audit_failed_models, vec!["0xbad".to_string()]);
+    assert_eq!(a.spawn.mode, SpawnProbe::MODE_BLOCK_PEDS);
+    assert!(a.vehicle_error_p95_m > 0.0 && a.vehicle_error_p95_m < 2.0, "écart p95 {}", a.vehicle_error_p95_m);
+    assert_eq!(a.ped_error_p95_m, 0.0, "aucun personnage copié");
+    assert!(bob.loss_pct == 0.0, "la séquence 0 n'est pas comptée comme perte ({} %)", bob.loss_pct);
+    assert!(bob.audit_age_ms.unwrap() < 2_500);
+    assert!(sim.clients[b].1.last_audit().is_some());
+}

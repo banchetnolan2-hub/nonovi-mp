@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nonovi_client::udp::UdpClient;
 use nonovi_client::Event;
-use nonovi_protocol::{EntityKind, PedAction, WorldInfo, MAX_LOOK_ITEMS, MAX_OUTFIT_ITEMS, MAX_SHOTS_PER_ACTION};
+use nonovi_protocol::{
+    EntityKind, PedAction, SpawnProbe, SyncAudit, WorldInfo, MAX_AUDIT_MODELS, MAX_LOOK_ITEMS, MAX_OUTFIT_ITEMS,
+    MAX_SHOTS_PER_ACTION,
+};
 use nonovi_sync::{Command, Mode};
 
 static INTERNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -362,6 +365,137 @@ pub unsafe extern "C" fn nv_set_vehicle_health(c: *mut NvClient, local_ref: u32,
                 i.engine_health = norm(engine);
                 i.dead = wrecked != 0;
             });
+        }
+    })
+}
+
+/// Audit de désynchronisation (voir `SyncAudit` du protocole), en C.
+/// `failed_models` : `failed_count` premiers éléments valides (8 au plus).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NvAudit {
+    pub game_vehicles: u32,
+    pub game_peds: u32,
+    pub private_vehicles: u32,
+    pub private_peds: u32,
+    pub copies_expected: u32,
+    pub copies_missing: u32,
+    pub create_failed: u32,
+    pub failed_count: u32,
+    pub failed_models: [u64; 8],
+    pub vehicle_error_mean_m: f32,
+    pub vehicle_error_p95_m: f32,
+    pub ped_error_mean_m: f32,
+    pub ped_error_p95_m: f32,
+    pub snaps: u32,
+    pub spawn_mode: u32,
+    pub spawn_hooks: u32,
+    pub ped_seen: u32,
+    pub ped_blocked: u32,
+    pub vehicle_seen: u32,
+    pub vehicle_blocked: u32,
+    pub script_thread_peds: u32,
+    pub script_thread_vehicles: u32,
+    pub game_peds_near: u32,
+    pub game_peds_near_blocked: u32,
+    pub game_vehicles_near: u32,
+    pub copies_blocked: u32,
+}
+
+fn sat16(v: u32) -> u16 {
+    v.min(u32::from(u16::MAX)) as u16
+}
+
+impl NvAudit {
+    fn to_protocol(&self) -> SyncAudit {
+        let n = (self.failed_count as usize).min(self.failed_models.len()).min(MAX_AUDIT_MODELS);
+        SyncAudit {
+            game_vehicles: sat16(self.game_vehicles),
+            game_peds: sat16(self.game_peds),
+            private_vehicles: sat16(self.private_vehicles),
+            private_peds: sat16(self.private_peds),
+            copies_expected: sat16(self.copies_expected),
+            copies_missing: sat16(self.copies_missing),
+            create_failed: sat16(self.create_failed),
+            failed_models: self.failed_models[..n].to_vec(),
+            spawn: SpawnProbe {
+                mode: self.spawn_mode.min(255) as u8,
+                hooks: (self.spawn_hooks & 3) as u8,
+                ped_seen: self.ped_seen,
+                ped_blocked: self.ped_blocked,
+                vehicle_seen: self.vehicle_seen,
+                vehicle_blocked: self.vehicle_blocked,
+                script_thread_peds: self.script_thread_peds,
+                script_thread_vehicles: self.script_thread_vehicles,
+                game_peds_near: self.game_peds_near,
+                game_peds_near_blocked: self.game_peds_near_blocked,
+                game_vehicles_near: self.game_vehicles_near,
+                copies_blocked: self.copies_blocked,
+            },
+            // Mesurés par le client Rust.
+            ..Default::default()
+        }
+    }
+
+    fn from_protocol(a: &SyncAudit) -> Self {
+        let mut out = NvAudit {
+            game_vehicles: a.game_vehicles.into(),
+            game_peds: a.game_peds.into(),
+            private_vehicles: a.private_vehicles.into(),
+            private_peds: a.private_peds.into(),
+            copies_expected: a.copies_expected.into(),
+            copies_missing: a.copies_missing.into(),
+            create_failed: a.create_failed.into(),
+            vehicle_error_mean_m: a.vehicle_error_mean_m,
+            vehicle_error_p95_m: a.vehicle_error_p95_m,
+            ped_error_mean_m: a.ped_error_mean_m,
+            ped_error_p95_m: a.ped_error_p95_m,
+            snaps: a.snaps.into(),
+            spawn_mode: a.spawn.mode.into(),
+            spawn_hooks: a.spawn.hooks.into(),
+            ped_seen: a.spawn.ped_seen,
+            ped_blocked: a.spawn.ped_blocked,
+            vehicle_seen: a.spawn.vehicle_seen,
+            vehicle_blocked: a.spawn.vehicle_blocked,
+            script_thread_peds: a.spawn.script_thread_peds,
+            script_thread_vehicles: a.spawn.script_thread_vehicles,
+            game_peds_near: a.spawn.game_peds_near,
+            game_peds_near_blocked: a.spawn.game_peds_near_blocked,
+            game_vehicles_near: a.spawn.game_vehicles_near,
+            copies_blocked: a.spawn.copies_blocked,
+            ..Default::default()
+        };
+        for (i, m) in a.failed_models.iter().take(8).enumerate() {
+            out.failed_models[i] = *m;
+            out.failed_count = i as u32 + 1;
+        }
+        out
+    }
+}
+
+/// Ferme la fenêtre d'audit avec les mesures du jeu (toutes les 2 s) ; le
+/// client ajoute écarts et recalages et l'envoie au serveur.
+#[no_mangle]
+pub unsafe extern "C" fn nv_send_audit(c: *mut NvClient, audit: *const NvAudit) {
+    guard((), || {
+        if let (Some(c), Some(a)) = (unsafe { client(c) }, unsafe { audit.as_ref() }) {
+            c.udp.client.send_audit(a.to_protocol());
+        }
+    })
+}
+
+/// Dernier audit envoyé, complet (écarts compris). Renvoie 1 et remplit
+/// *out, 0 si aucun audit n'a encore été envoyé.
+#[no_mangle]
+pub unsafe extern "C" fn nv_last_audit(c: *mut NvClient, out: *mut NvAudit) -> i32 {
+    guard(0, || {
+        let (Some(c), Some(out)) = (unsafe { client(c) }, unsafe { out.as_mut() }) else { return 0 };
+        match c.udp.client.last_audit() {
+            Some(a) => {
+                *out = NvAudit::from_protocol(a);
+                1
+            }
+            None => 0,
         }
     })
 }

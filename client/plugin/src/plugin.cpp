@@ -57,6 +57,11 @@ struct Config {
     bool replay_shots = true;   // tirs des autres montrés sur leur copie
     bool return_after_death = true; // après la mort : ramené près des autres
     bool ask_on_start = true;   // au lancement : demander avant de rejoindre la partie
+    // Créations de véhicules signalées par VISE utilisées pour partager le
+    // trafic. Ces événements n'arrivaient jamais avant le script
+    // nonovi-pnj.luau (VISE n'installe ses crochets qu'avec un filtre) :
+    // désactivé par défaut pour que la mesure ne change pas le partage.
+    bool share_spawn_events = false;
     uint32_t menu_key = VK_F2;  // « menu_key = F2 » (F1 à F12)
 };
 
@@ -83,6 +88,8 @@ struct State {
     vise_handle_t hud_handle{};
     vise_handle_t key_handle{};
     vise_handle_t spawn_event_handle{};
+    vise_handle_t ped_event_handle{};   // « vise:ped_spawn » (audit)
+    vise_handle_t probe_event_handle{}; // « nonovi:pnj_stats » (script nonovi-pnj.luau)
     std::filesystem::path dir;
     Config cfg;
     nv_client* client = nullptr;
@@ -192,6 +199,8 @@ Config read_config()
             cfg.land_on_host = value != "0";
         else if (key == "ask_on_start")
             cfg.ask_on_start = value != "0";
+        else if (key == "share_spawn_events")
+            cfg.share_spawn_events = value == "1";
         else if (key == "replay_shots")
             cfg.replay_shots = value != "0";
         else if (key == "puppet_driving")
@@ -227,6 +236,11 @@ void connect()
     g.sync->set_puppet_driving(g.cfg.puppet_driving);
     g.sync->set_return_after_death(g.cfg.return_after_death);
     g.sync->set_share_waypoint(g.cfg.share_waypoint);
+    g.sync->set_emitter([](std::string_view name, std::string_view json) {
+        const auto* api = g.host.get();
+        if (api && api->emit_event)
+            (void)api->emit_event(api->ctx, vise::view(name), vise::view(json), 0u);
+    });
 }
 
 void start()
@@ -265,8 +279,31 @@ void handle_choice()
 void VISE_CALL on_vehicle_spawn(void*, vise_str_view_t, vise_str_view_t payload)
 {
     try {
+        if (g.sync) {
+            g.sync->on_spawn_event_audit(vise::view(payload), true);
+            if (g.cfg.share_spawn_events)
+                g.sync->on_vehicle_spawn_event(vise::view(payload));
+        }
+    } catch (...) {
+    }
+}
+
+// Création d'un personnage par le jeu, signalée par VISE (audit).
+void VISE_CALL on_ped_spawn(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    try {
         if (g.sync)
-            g.sync->on_vehicle_spawn_event(vise::view(payload));
+            g.sync->on_spawn_event_audit(vise::view(payload), false);
+    } catch (...) {
+    }
+}
+
+// Compteurs du filtre de création, envoyés par le script nonovi-pnj.luau.
+void VISE_CALL on_spawn_probe(void*, vise_str_view_t, vise_str_view_t payload)
+{
+    try {
+        if (g.sync)
+            g.sync->on_spawn_probe(vise::view(payload));
     } catch (...) {
     }
 }
@@ -581,6 +618,24 @@ float draw_diag_page(const Ui& ui, const nonovi::HudSnapshot& s, float x, float 
     row(c1, y, "Rejoués", b, theme::kText);
     row(c2, y, "Erreurs", fmt("%.0f", static_cast<double>(st.io_errors + st.internal_errors)),
         (st.io_errors + st.internal_errors) > 0 ? theme::kBad : theme::kGood);
+    y += 24;
+    // Audit (audit.cpp) : ce que le jeu montre et que les autres ne voient pas.
+    if (s.has_audit) {
+        const auto& a = s.audit;
+        std::snprintf(b, sizeof b, "%u voitures, %u passants", a.private_vehicles, a.private_peds);
+        row(c1, y, "Seulement chez moi", b, (a.private_vehicles + a.private_peds) > 0 ? theme::kWarn : theme::kGood);
+        std::snprintf(b, sizeof b, "%u sur %u, %u refusées", a.copies_missing, a.copies_expected, a.create_failed);
+        row(c2, y, "Copies manquantes", b, (a.copies_missing + a.create_failed) > 0 ? theme::kWarn : theme::kGood);
+        y += 24;
+        static const char* const kModes[] = {"absent", "observe", "bloque passants", "bloque tout"};
+        std::snprintf(b, sizeof b, "%s, %u passants bloqués", kModes[a.spawn_mode < 4 ? a.spawn_mode : 0], a.ped_blocked);
+        row(c1, y, "Filtre VISE", b, a.spawn_mode == 0 ? theme::kMuted : theme::kText);
+        std::snprintf(b, sizeof b, "%.1f m voitures, %.1f m persos", a.vehicle_error_p95_m, a.ped_error_p95_m);
+        row(c2, y, "Écart (95 %)", b, quality(std::max(a.vehicle_error_p95_m, a.ped_error_p95_m), 1.0f, 4.0f));
+    } else {
+        row(c1, y, "Audit", "en attente (2 s)", theme::kMuted);
+        y += 24;
+    }
     y += 30;
     ui.line(x, y, x + pw, y, theme::kLine);
     y += 10;
@@ -609,7 +664,7 @@ void draw_menu(const Ui& ui, const nonovi::HudSnapshot& s, const nonovi::PersoVi
 
     // Hauteur du contenu, pour dessiner le fond d'abord.
     const float row_h = 44;
-    float content = tab == kTabDiag ? 330.0f : 0.0f;
+    float content = tab == kTabDiag ? 378.0f : 0.0f;
     content += row_h * static_cast<float>(rows.size()) + 8;
     const float head_h = 74, tabs_h = 48, foot_h = 40;
     const float ph = head_h + tabs_h + content + foot_h + 12;
@@ -655,7 +710,7 @@ void draw_menu(const Ui& ui, const nonovi::HudSnapshot& s, const nonovi::PersoVi
     y += tabs_h;
 
     if (tab == kTabDiag)
-        y = std::max(y + 330.0f, draw_diag_page(ui, s, x + pad, y, pw - 2 * pad));
+        y = std::max(y + 378.0f, draw_diag_page(ui, s, x + pad, y, pw - 2 * pad));
 
     // Lignes du menu.
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -958,6 +1013,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         if (!api.has_events() ||
             api.subscribe_event("vise:vehicle_spawn", &on_vehicle_spawn, nullptr, &g.spawn_event_handle) != VISE_OK)
             log_line("événements de VISE indisponibles : en hôte, seul le trafic trouvé par recherche sera partagé");
+        if (api.has_events()) {
+            (void)api.subscribe_event("vise:ped_spawn", &on_ped_spawn, nullptr, &g.ped_event_handle);
+            (void)api.subscribe_event("nonovi:pnj_stats", &on_spawn_probe, nullptr, &g.probe_event_handle);
+        }
         if (api.has_keyboard())
             log_line("chargé (F2 : menu, F7 : afficher ou masquer le diagnostic)");
         else
@@ -977,6 +1036,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
             (void)g.host.unregister_key(g.key_handle);
         if (vise_handle_valid(g.spawn_event_handle))
             (void)g.host.unsubscribe_event(g.spawn_event_handle);
+        if (vise_handle_valid(g.ped_event_handle))
+            (void)g.host.unsubscribe_event(g.ped_event_handle);
+        if (vise_handle_valid(g.probe_event_handle))
+            (void)g.host.unsubscribe_event(g.probe_event_handle);
         if (vise_handle_valid(g.hud_handle))
             (void)g.host.unregister_hud(g.hud_handle);
         if (vise_handle_valid(g.tick_handle))

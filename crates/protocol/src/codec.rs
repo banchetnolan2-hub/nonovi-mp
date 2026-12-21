@@ -154,6 +154,26 @@ mod tests {
     }
 
     #[test]
+    fn full_sync_audit_fits_alone() {
+        let a = SyncAudit {
+            game_vehicles: u16::MAX,
+            failed_models: vec![u64::MAX; MAX_AUDIT_MODELS],
+            spawn: SpawnProbe { ped_seen: u32::MAX, ..Default::default() },
+            ..Default::default()
+        };
+        let p = Packet {
+            protocol: PROTOCOL_VERSION,
+            seq: 0,
+            reliable: vec![],
+            acks: vec![],
+            unreliable: vec![Message::SyncAudit(a)],
+        };
+        let bytes = encode(&p).unwrap();
+        assert!(bytes.len() < 200, "{} octets", bytes.len());
+        assert_eq!(decode(&bytes).unwrap(), p);
+    }
+
+    #[test]
     fn garbage_is_rejected() {
         assert!(decode(&[0xff; 16]).is_err());
         assert!(matches!(decode(&vec![0u8; MAX_DATAGRAM + 1]), Err(CodecError::TooLarge(_))));

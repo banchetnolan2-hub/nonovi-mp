@@ -1,5 +1,6 @@
 //! Mesures exposées par le serveur, en JSON sur `/api/diagnostics`.
 
+use nonovi_protocol::SyncAudit;
 use serde::Serialize;
 
 use crate::session::Server;
@@ -108,6 +109,11 @@ pub struct ClientDiag {
     pub snaps: Option<u16>,
     pub max_error_m: Option<f32>,
     pub late_states: Option<u16>,
+    /// Dernier audit de désynchronisation du joueur (plugin récent seulement).
+    pub audit: Option<SyncAudit>,
+    pub audit_age_ms: Option<u64>,
+    /// Modèles refusés de l'audit en hexadécimal (JSON perd la précision des u64).
+    pub audit_failed_models: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -165,6 +171,13 @@ pub(crate) fn collect(s: &Server, now_us: u64) -> Diagnostics {
                 snaps: r.map(|r| r.snaps),
                 max_error_m: r.map(|r| r.max_error_m),
                 late_states: r.map(|r| r.late_states),
+                audit: c.audit.as_ref().map(|(a, _)| a.clone()),
+                audit_age_ms: c.audit.as_ref().map(|(_, t)| ms(now_us.saturating_sub(*t))),
+                audit_failed_models: c
+                    .audit
+                    .as_ref()
+                    .map(|(a, _)| a.failed_models.iter().map(|m| format!("{m:#x}")).collect())
+                    .unwrap_or_default(),
             }
         })
         .collect();

@@ -254,6 +254,93 @@ pub enum Message {
         net_id: NetId,
         action: PedAction,
     },
+
+    // ---- ajout compatible (protocole 10 inchangé) ----------------------------
+    /// Client -> serveur : mesures de désynchronisation (non fiable, toutes
+    /// les 2 s). Toujours envoyé SEUL dans un datagramme de séquence 0 : un
+    /// serveur qui ne connaît pas ce message rejette ce datagramme-là sans
+    /// perdre d'autres messages, et la séquence 0 n'entre pas dans le calcul
+    /// de la perte. Doit rester la dernière variante (postcard numérote les
+    /// variantes dans l'ordre).
+    SyncAudit(SyncAudit),
+}
+
+/// Mesures de désynchronisation vues par le jeu d'un joueur, sur une fenêtre
+/// de 2 s (sauf mention « cumul »). But : savoir d'où vient un problème
+/// (entité absente d'un côté, création refusée, copie en retard) au lieu de
+/// corriger au hasard.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SyncAudit {
+    /// Véhicules et personnages que le jeu montre autour du joueur
+    /// (GET_PED_NEARBY_VEHICLES / _PEDS, ~60 m), son personnage exclu.
+    pub game_vehicles: u16,
+    pub game_peds: u16,
+    /// Parmi eux, ceux qui n'existent que chez ce joueur : ni partagés par
+    /// lui, ni copies d'une entité d'un autre joueur. Ce sont les entités que
+    /// les autres ne voient pas : la source première des mondes différents.
+    pub private_vehicles: u16,
+    pub private_peds: u16,
+    /// Entités d'autres joueurs connues du jeu et à portée de copie, et
+    /// combien d'entre elles n'ont pas (encore) de copie dans le jeu.
+    pub copies_expected: u16,
+    pub copies_missing: u16,
+    /// Créations de copies refusées par le jeu pendant la fenêtre, et leurs
+    /// modèles (au plus `MAX_AUDIT_MODELS`).
+    pub create_failed: u16,
+    pub failed_models: Vec<u64>,
+    /// Écart entre chaque copie et la position voulue (m), mesuré à chaque
+    /// image : moyenne et 95e centile, véhicules puis personnages.
+    pub vehicle_error_mean_m: f32,
+    pub vehicle_error_p95_m: f32,
+    pub ped_error_mean_m: f32,
+    pub ped_error_p95_m: f32,
+    /// Repositionnements brutaux (téléportations de copies) pendant la fenêtre.
+    pub snaps: u16,
+    /// Test du filtre de création de VISE (étape 1).
+    pub spawn: SpawnProbe,
+}
+
+/// Modèles refusés transmis au plus par rapport.
+pub const MAX_AUDIT_MODELS: usize = 8;
+
+/// État du filtre de création de VISE chez un joueur (script
+/// nonovi-pnj.luau). Compteurs cumulés depuis le lancement du jeu.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct SpawnProbe {
+    /// `SpawnProbe::MODE_*`.
+    pub mode: u8,
+    /// `HOOK_PED` | `HOOK_VEHICLE` : crochets de création du jeu actifs.
+    pub hooks: u8,
+    /// Créations vues et bloquées par VISE, tous fils d'exécution confondus.
+    pub ped_seen: u32,
+    pub ped_blocked: u32,
+    pub vehicle_seen: u32,
+    pub vehicle_blocked: u32,
+    /// Créations du jeu (source « game_hook ») vues par le filtre Luau, qui
+    /// ne tourne que sur le fil du script : si ce nombre suit `*_seen`, le
+    /// jeu crée sur ce fil et on peut trier par source.
+    pub script_thread_peds: u32,
+    pub script_thread_vehicles: u32,
+    /// Créations du jeu signalées par l'événement « vise:*_spawn » à moins
+    /// de 150 m du joueur, et parmi elles celles bloquées.
+    pub game_peds_near: u32,
+    pub game_peds_near_blocked: u32,
+    pub game_vehicles_near: u32,
+    /// Nos copies de personnages refusées alors que le blocage était actif.
+    pub copies_blocked: u32,
+}
+
+impl SpawnProbe {
+    /// Script absent ou muet.
+    pub const MODE_NONE: u8 = 0;
+    /// Observe sans rien changer.
+    pub const MODE_OBSERVE: u8 = 1;
+    /// Bloque les passants créés par le jeu.
+    pub const MODE_BLOCK_PEDS: u8 = 2;
+    /// Bloque passants et véhicules créés par le jeu.
+    pub const MODE_BLOCK_ALL: u8 = 3;
+    pub const HOOK_PED: u8 = 1;
+    pub const HOOK_VEHICLE: u8 = 2;
 }
 
 /// Gestes d'un personnage, lus chez son propriétaire avec les natives du jeu
