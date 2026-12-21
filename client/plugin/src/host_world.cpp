@@ -1,4 +1,15 @@
-// Monde de l'hôte : le trafic d'un seul joueur (l'hôte) est celui de tous.
+// Monde partagé par zones, comme GTA Online.
+//
+// Avant (jusqu'au 21/12) : seul l'hôte faisait vivre le trafic ; un invité
+// loin de lui roulait dans des rues vides. Maintenant chaque joueur fait vivre
+// le trafic et les passants AUTOUR DE LUI et les partage, sauf si un joueur
+// prioritaire est à moins de kZoneEnter (l'hôte d'abord, puis le plus ancien,
+// c'est-à-dire le plus petit numéro) : on est alors dans SA zone, et on se
+// comporte en invité (ci-dessous). Écart kZoneEnter / kZoneLeave : pas de
+// va-et-vient à la limite. L'heure et la météo restent celles de l'hôte.
+//
+// Le texte qui suit décrit les deux comportements ; « hôte » y veut dire
+// « joueur qui fait vivre sa zone ».
 //
 // Problème réglé : chaque jeu avait son propre trafic. Un invité qui conduisait
 // renversait chez l'hôte des voitures qu'il ne voyait pas, et inversement.
@@ -57,6 +68,8 @@ constexpr float kPedAdoptRange = 50.0f;      // passants partagés jusqu'à cett
 constexpr float kPedRange = 70.0f;           // au-delà, un passant n'est plus partagé
 constexpr int kMaxPeds = 20;                 // le serveur en accepte 24
 constexpr int kNewPedsPerScan = 2;           // lecture de la tenue : ~50 natives par passant
+constexpr float kZoneEnter = 200.0f;         // un joueur prioritaire plus près : sa zone
+constexpr float kZoneLeave = 300.0f;         // et j'en ressors au-delà
 
 // Points de recherche autour de l'hôte (un par tick, à tour de rôle).
 // Lecture minimale du JSON produit par VISE (core/src/spawn_intercept.cpp) :
@@ -89,7 +102,7 @@ bool json_number(std::string_view j, std::string_view key, float& out)
 void Sync::on_vehicle_spawn_event(std::string_view j)
 {
     ++spawn_events_;
-    if (role_ != Role::Host)
+    if (!populating_)
         return;
     // Nos propres copies passent aussi par là (source « vise_native ») : à ignorer.
     if (json_string(j, "source") == "vise_native" || json_string(j, "action") == "block")
@@ -121,10 +134,12 @@ void Sync::leave()
         game_.stop_load_scene();
         travel_ = Travel::None;
     }
-    if (role_ == Role::Guest) {
+    if (role_ != Role::Unknown && !populating_) {
         game_.set_traffic_cap(1.0f);
         game_.enable_all_parked_generators();
     }
+    populating_ = false;
+    zone_known_ = false;
     if (weather_frozen_) {
         game_.release_weather();
         weather_frozen_ = false;
@@ -143,27 +158,71 @@ void Sync::update_role()
         r = st.host_id == st.client_id ? Role::Host : Role::Guest;
     if (r == role_)
         return;
-    if (role_ == Role::Guest) {
-        game_.set_traffic_cap(1.0f); // le jeu reprend son trafic normal
-        game_.enable_all_parked_generators();
-        if (weather_frozen_) {
-            game_.release_weather();
-            weather_frozen_ = false;
-        }
+    if (role_ == Role::Guest && weather_frozen_) { // l'heure et la météo restent celles de l'hôte
+        game_.release_weather();
+        weather_frozen_ = false;
     }
     role_ = r;
-    if (r == Role::Host) {
-        log("je suis l'hôte : mon trafic est partagé avec les autres");
-    } else if (r == Role::Guest) {
+    if (r == Role::Host)
+        log("je suis l'hôte : l'heure et la météo de mon jeu sont celles de tous");
+    else if (r == Role::Guest)
+        log("je rejoins la partie : heure et météo de l'hôte");
+    if (r == Role::Unknown && zone_known_ && !populating_) {
+        game_.set_traffic_cap(1.0f);
+        game_.enable_all_parked_generators();
+    }
+    if (r == Role::Unknown)
+        zone_known_ = false;
+}
+
+// Le joueur `player` a-t-il priorité sur moi pour faire vivre une zone ?
+// L'hôte d'abord, puis le plus petit numéro (le plus ancien).
+bool Sync::outranks(int32_t player) const
+{
+    if (player == host_id_)
+        return true;
+    if (my_id_ == host_id_)
+        return false;
+    return player < my_id_;
+}
+
+void Sync::update_zone()
+{
+    if (role_ == Role::Unknown || !my_ped_.valid())
+        return;
+    const Vec3 me = game_.entity(my_ped_).coords();
+    bool populate = true;
+    int32_t owner_of_zone = -1;
+    for (const auto& [id, pos] : player_pos_) {
+        if (id == my_id_ || !outranks(id))
+            continue;
+        const float d = dist(me, pos);
+        if (d < (populating_ || !zone_known_ ? kZoneEnter : kZoneLeave)) {
+            populate = false;
+            owner_of_zone = id;
+        }
+    }
+    if (zone_known_ && populate == populating_)
+        return;
+    const bool first = !zone_known_;
+    zone_known_ = true;
+    populating_ = populate;
+    if (populate) {
+        if (!first) {
+            game_.set_traffic_cap(1.0f); // le jeu reprend son trafic normal autour de moi
+            game_.enable_all_parked_generators();
+        }
+        log("ma zone : je fais vivre le trafic et les passants autour de moi et je les partage");
+    } else {
         // Mes copies sont des entités de mission : le retrait du trafic ne les touche pas.
         game_.clear_traffic();
-        log("je rejoins le monde de l'hôte : mon propre trafic est retiré");
+        log("zone de " + player_name(owner_of_zone) + " : son trafic remplace le mien");
     }
 }
 
 int Sync::traffic_count() const
 {
-    if (role_ == Role::Host)
+    if (populating_)
         return static_cast<int>(
             std::count_if(owned_.begin(), owned_.end(), [](auto& o) { return o.second.kind == NV_KIND_AMBIENT; }));
     return static_cast<int>(std::count_if(copies_.begin(), copies_.end(), [](auto& c) {
@@ -370,6 +429,22 @@ void Sync::update_traffic_host()
 void Sync::update_traffic_guest()
 {
     candidates_.clear();
+    // Trafic que je partageais (ou que j'ai repris) : loin de moi, il n'est
+    // plus partagé ; celui de la zone où j'entre vient de son joueur.
+    if (my_ped_.valid()) {
+        const Vec3 me = game_.entity(my_ped_).coords();
+        for (auto it = owned_.begin(); it != owned_.end();) {
+            const float range = it->second.kind == NV_KIND_AMBIENT_PED ? kPedRange : kTrafficRange;
+            if (is_ambient_kind(it->second.kind) &&
+                (!game_.exists(it->second.handle) || dist(game_.entity(it->second.handle).coords(), me) > range)) {
+                game_.remove(it->second.puppet_driver);
+                nv_despawn(client_, it->first);
+                it = owned_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     game_.set_traffic_cap(0.0f);
     game_.suppress_traffic_this_frame();
 

@@ -447,10 +447,10 @@ fn host_pedestrians_and_weapon_in_hand() {
     sim.run(1_000_000, &mut |_, _, _| {});
     let bob_id = sim.clients[1].1.id;
 
-    // Alice (hôte) partage 30 passants : le serveur en garde 24.
+    // Alice partage 30 passants : le serveur en garde 24 (sa part).
     let peds: Vec<u32> = (0..30).map(|i| sim.clients[0].1.spawn(EntityKind::AmbientPed, 100 + i)).collect();
-    // Bob n'est pas l'hôte : refusé.
-    sim.clients[1].1.spawn(EntityKind::AmbientPed, 7);
+    // Bob, dans sa propre zone, partage aussi un passant (monde par zones).
+    let bob_ped = sim.clients[1].1.spawn(EntityKind::AmbientPed, 7);
     let me = sim.clients[0].1.spawn(EntityKind::Player, 1);
     sim.clients[0].1.set_info(me, |i| i.weapon = 0x1B06D571);
     sim.run(1_500_000, &mut |i, c, t| {
@@ -465,7 +465,8 @@ fn host_pedestrians_and_weapon_in_hand() {
     let bob = &sim.clients[1].1;
     let seen = bob.remotes.values().filter(|r| r.kind == EntityKind::AmbientPed).count();
     assert_eq!(seen, 24, "Bob voit les passants d'Alice, 24 au plus");
-    assert!(bob.events.iter().any(|e| matches!(e, Event::Rejected(w) if w.contains("passants"))));
+    assert!(sim.clients[0].1.events.iter().any(|e| matches!(e, Event::Rejected(w) if w.contains("à toi"))));
+    assert!(bob.net_id(bob_ped).is_some(), "le passant de Bob est accepté");
     let me_net = sim.clients[0].1.net_id(me).unwrap();
     assert_eq!(bob.remotes[&me_net].info.weapon, 0x1B06D571, "Bob voit l'arme d'Alice");
 
@@ -480,8 +481,9 @@ fn host_pedestrians_and_weapon_in_hand() {
     assert!(mine >= 24, "Bob possède les passants repris ({mine})");
 }
 
-/// Monde de l'hôte : seul l'hôte partage son trafic, et s'il part, le plus
-/// ancien des joueurs restants devient hôte et reprend ses véhicules du trafic.
+/// Monde partagé : l'hôte et l'invité partagent chacun le trafic de leur zone ;
+/// si l'hôte part, le plus ancien des joueurs restants devient hôte et reprend
+/// ses véhicules du trafic (positions inconnues ici : règle de l'hôte).
 #[test]
 fn host_shares_traffic_and_hands_it_over_when_leaving() {
     let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.05 }, 8);
@@ -495,8 +497,8 @@ fn host_shares_traffic_and_hands_it_over_when_leaving() {
     assert!(!sim.clients[1].1.is_host());
     assert_eq!(sim.clients[2].1.host, sim.clients[0].1.id, "tous connaissent l'hôte");
 
-    // Un invité ne peut pas partager de trafic.
-    sim.clients[1].1.spawn(EntityKind::Ambient, 5);
+    // Monde par zones : un invité partage aussi le trafic de sa zone.
+    let bob_car = sim.clients[1].1.spawn(EntityKind::Ambient, 5);
     // L'hôte partage deux voitures du trafic.
     let refs = [sim.clients[0].1.spawn(EntityKind::Ambient, 5), sim.clients[0].1.spawn(EntityKind::Ambient, 6)];
     sim.run(2_000_000, &mut |i, c, t| {
@@ -507,11 +509,11 @@ fn host_shares_traffic_and_hands_it_over_when_leaving() {
             }
         }
     });
-    assert_eq!(sim.server.entity_count(), 2, "le trafic de l'invité est refusé");
-    assert!(sim.clients[1].1.events.iter().any(|e| matches!(e, Event::Rejected(w) if w.contains("hôte"))));
-    for (_, c) in &sim.clients[1..] {
-        assert_eq!(c.remotes.values().filter(|r| r.kind == EntityKind::Ambient).count(), 2);
-    }
+    assert_eq!(sim.server.entity_count(), 3, "le trafic de l'invité est accepté aussi");
+    assert!(sim.clients[1].1.net_id(bob_car).is_some());
+    let ambient = |c: &Client| c.remotes.values().filter(|r| r.kind == EntityKind::Ambient).count();
+    assert_eq!(ambient(&sim.clients[1].1), 2, "Bob voit les deux voitures d'Alice");
+    assert_eq!(ambient(&sim.clients[2].1), 3, "Carol voit celles d'Alice et de Bob");
 
     // L'hôte part : Bob, arrivé avant Carol, devient hôte et reprend le trafic.
     let (alice_addr, mut alice) = sim.clients.remove(0);
@@ -523,13 +525,13 @@ fn host_shares_traffic_and_hands_it_over_when_leaving() {
     assert!(sim.clients[0].1.is_host());
     assert_eq!(sim.clients[1].1.host, bob_id);
     let net_ids: Vec<_> = sim.clients[0].1.owned.values().flatten().copied().collect();
-    assert_eq!(net_ids.len(), 2, "Bob possède les deux voitures du trafic");
+    assert_eq!(net_ids.len(), 3, "Bob possède les deux voitures d'Alice et la sienne");
     for n in net_ids {
         assert_eq!(sim.server.owner_of(n), Some(bob_id));
     }
     let gained = sim.clients[0].1.events.iter().filter(|e| matches!(e, Event::OwnershipGained { .. })).count();
     assert_eq!(gained, 2, "le plugin de Bob est prévenu pour chacune");
-    assert_eq!(sim.clients[1].1.remotes.len(), 2, "Carol les voit toujours");
+    assert_eq!(sim.clients[1].1.remotes.len(), 3, "Carol les voit toujours");
 }
 
 /// Monde permanent (serveur sur un NAS) : quand tout le monde part, les
@@ -611,6 +613,44 @@ fn far_traffic_waits_for_a_nearby_player_and_makes_room() {
     assert!(sim.clients[0].1.net_id(new_car).is_some(), "la nouvelle voiture est acceptée");
     assert_eq!(sim.server.owner_of(far_net), None, "la lointaine sans propriétaire est retirée");
     assert_eq!(sim.server.owner_of(near_net), Some(bob_id), "celle de Bob reste");
+}
+
+/// Monde par zones (comme GTA Online) : deux joueurs loin l'un de l'autre
+/// partagent chacun le trafic autour d'eux. Quand Alice part, sa voiture va
+/// au joueur le plus proche d'elle (Carol), pas à l'hôte resté loin.
+#[test]
+fn each_player_shares_its_zone_and_the_nearest_inherits() {
+    let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.0 }, 33);
+    sim.add("bob", ""); // hôte, à l'autre bout de la carte
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("carol", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let peds: Vec<u32> = (0..3).map(|i| sim.clients[i].1.spawn(EntityKind::Player, 1)).collect();
+    let bob_car = sim.clients[0].1.spawn(EntityKind::Ambient, 5);
+    let alice_car = sim.clients[1].1.spawn(EntityKind::Ambient, 6);
+    let at = [[3000.0, 0.0, 0.0], [0.0, 0.0, 0.0], [60.0, 0.0, 0.0]];
+    let drive = move |i: usize, c: &mut Client| {
+        c.set_owned_state(peds[i], at[i], [0.0; 3], [0.0; 3]);
+        if i == 0 {
+            c.set_owned_state(bob_car, [3010.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+        } else if i == 1 {
+            c.set_owned_state(alice_car, [20.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+        }
+    };
+    sim.run(1_000_000, &mut |i, c, _| drive(i, c));
+    let bob_net = sim.clients[0].1.net_id(bob_car).expect("voiture de l'hôte acceptée");
+    let alice_net = sim.clients[1].1.net_id(alice_car).expect("voiture de l'invitée acceptée");
+    assert!(sim.clients[2].1.remotes.contains_key(&bob_net) && sim.clients[2].1.remotes.contains_key(&alice_net));
+
+    let carol_id = sim.clients[2].1.id;
+    let (addr, mut alice) = sim.clients.remove(1);
+    let bye = alice.disconnect();
+    sim.send(addr, SERVER.parse().unwrap(), bye);
+    sim.run(1_000_000, &mut |i, c, _| drive(if i == 0 { 0 } else { 2 }, c));
+    assert_eq!(sim.server.owner_of(alice_net), Some(carol_id), "Carol, à 40 m, reprend la voiture d'Alice");
+    assert_eq!(sim.server.owner_of(bob_net), Some(sim.clients[0].1.id), "celle de Bob ne bouge pas");
 }
 
 #[test]

@@ -20,10 +20,13 @@ pub struct Config {
     pub max_entities_per_client: usize,
     /// Un véhicule sans propriétaire depuis ce délai est supprimé.
     pub orphan_timeout_us: u64,
-    /// Nombre maximal de véhicules du trafic partagés par l'hôte.
+    /// Nombre maximal de véhicules du trafic partagés (tous joueurs confondus).
     pub max_ambient: usize,
-    /// Passants de l'hôte partagés au plus.
+    /// Passants partagés au plus (tous joueurs confondus).
     pub max_ambient_peds: usize,
+    /// Part d'un seul joueur (sa zone) dans ces deux totaux.
+    pub max_ambient_per_client: usize,
+    pub max_ambient_peds_per_client: usize,
     /// Monde permanent : une voiture du trafic sans propriétaire (tous les
     /// joueurs proches partis) reste dans le monde partagé ce temps-là, pour
     /// les joueurs qui reviennent.
@@ -45,8 +48,10 @@ impl Default for Config {
             timeout_us: 20_000_000,
             max_entities_per_client: 32,
             orphan_timeout_us: 300_000_000,
-            max_ambient: 56,
-            max_ambient_peds: 24,
+            max_ambient: 120,
+            max_ambient_peds: 48,
+            max_ambient_per_client: 56,
+            max_ambient_peds_per_client: 24,
             ambient_keep_us: 30 * 60 * 1_000_000,
             handover_distance_m: 300.0,
         }
@@ -333,8 +338,18 @@ impl Server {
             }
             Message::SpawnRequest { local_ref, kind, model } => {
                 if kind.is_ambient() {
-                    if self.host != Some(me) {
-                        return self.reject(from, "seul l'hôte partage le trafic et les passants".into(), now_us);
+                    // Monde par zones (comme GTA Online) : chaque joueur partage le
+                    // trafic et les passants autour de lui ; le plugin décide qui
+                    // fait vivre quelle zone. Le serveur borne le total et la part
+                    // de chacun.
+                    let mine = self.entities.values().filter(|e| e.kind == kind && e.owner == Some(me)).count();
+                    let per_client = if kind == EntityKind::Ambient {
+                        self.cfg.max_ambient_per_client
+                    } else {
+                        self.cfg.max_ambient_peds_per_client
+                    };
+                    if mine >= per_client {
+                        return self.reject(from, format!("trop d'entités du monde à toi ({mine})"), now_us);
                     }
                     let (max, what) = if kind == EntityKind::Ambient {
                         (self.cfg.max_ambient, "véhicules du trafic")
@@ -540,20 +555,27 @@ impl Server {
         let mut orphaned = Vec::new();
         let mut migrated = Vec::new();
         let mut seats_changed = Vec::new();
-        let heir = self.host;
-        let heir_pos = heir.and_then(|h| self.player_pos(h));
         let reach2 = self.cfg.handover_distance_m * self.cfg.handover_distance_m;
+        let positions: Vec<(ClientId, [f32; 3])> =
+            self.clients.values().filter_map(|c| self.player_pos(c.id).map(|p| (c.id, p))).collect();
+        let host = self.host;
         for (&net_id, e) in self.entities.iter_mut() {
             if e.owner == Some(id) {
-                // Position du nouvel hôte inconnue : on garde l'ancienne règle (il reprend tout).
-                let near_heir = match (heir_pos, e.last_state) {
-                    (Some(p), Some(s)) => dist2(p, s.pos) <= reach2,
-                    _ => true,
+                // Héritier : le joueur le plus proche, à moins de handover_distance_m.
+                // Positions inconnues : l'hôte, comme avant.
+                let heir = match e.last_state {
+                    Some(s) if !positions.is_empty() => positions
+                        .iter()
+                        .map(|(c, p)| (*c, dist2(*p, s.pos)))
+                        .filter(|(_, d)| *d <= reach2)
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|(c, _)| c),
+                    _ => host,
                 };
                 if e.kind == EntityKind::Player {
                     despawned.push(net_id);
                 } else if e.kind.is_ambient() {
-                    match heir.filter(|_| near_heir) {
+                    match heir {
                         Some(h) => {
                             e.owner = Some(h);
                             e.last_state = None;

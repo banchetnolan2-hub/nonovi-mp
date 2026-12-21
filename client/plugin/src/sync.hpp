@@ -215,6 +215,8 @@ private:
         double seen_s = 0;
     };
     void update_role();
+    void update_zone();
+    [[nodiscard]] bool outranks(int32_t player) const;
     void update_traffic_host();
     void update_traffic_guest();
     bool world_ready();
@@ -311,6 +313,13 @@ private:
     std::vector<std::string> recent_;
 
     Role role_ = Role::Unknown;
+    // Monde par zones, comme GTA Online (host_world.cpp) : je fais vivre le
+    // trafic et les passants autour de moi, sauf si un joueur prioritaire
+    // (l'hôte, puis le plus ancien) est près de moi : c'est alors son monde.
+    bool populating_ = false;
+    bool zone_known_ = false;     // populating_ déjà décidé une fois
+    Vec3 me_pos_{};               // ma position ce tick (copies lointaines)
+    int dormant_copies_ = 0;      // copies du trafic lointaines non créées (journal)
     std::vector<Candidate> candidates_; // véhicules signalés, à retrouver dans le jeu
     int spawn_events_ = 0;
     bool probe_logged_ = false;
