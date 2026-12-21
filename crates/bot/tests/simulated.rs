@@ -349,6 +349,45 @@ fn late_joiner_receives_existing_entities() {
     assert_eq!(sim.clients[1].1.remotes.len(), 2, "malgré 10 % de perte, le canal fiable livre tout");
 }
 
+/// Aspect des voitures : la liste complète (192 éléments, valeurs les plus
+/// longues à encoder) d'une voiture qui a déjà conducteur, santé et sièges
+/// tient dans un paquet, arrive chez l'autre joueur et chez celui qui
+/// rejoint après coup ; une liste trop longue est coupée par le serveur.
+#[test]
+fn vehicle_look_reaches_others() {
+    let mut sim = Sim::new(Link { latency_us: 40_000, jitter_us: 10_000, loss: 0.1 }, 23);
+    sim.add("alice", "");
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let car = sim.clients[0].1.spawn(EntityKind::Ambient, 77);
+    let look: Vec<u32> = (0..MAX_LOOK_ITEMS as u32).map(|i| u32::MAX - i).collect();
+    sim.clients[0].1.set_info(car, |i| {
+        i.look = look.clone();
+        i.driver_model = u64::MAX;
+        i.seats = vec![None; 8];
+        i.body_health = 0.35;
+        i.engine_health = 0.65;
+    });
+    sim.run(1_500_000, &mut |i, c, t| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(car, pos, rot, vel);
+        }
+    });
+    let net = sim.clients[0].1.net_id(car).unwrap();
+    assert_eq!(sim.clients[1].1.remotes[&net].info.look, look, "Bob voit l'aspect de la voiture d'Alice");
+    assert_eq!(sim.clients[0].1.packets_too_big, 0, "l'aspect tient dans un paquet");
+
+    sim.add("carol", "");
+    sim.run(2_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.clients[2].1.remotes[&net].info.look, look, "Carol, arrivée après, le voit aussi");
+
+    let long: Vec<u32> = (0..300).collect();
+    sim.clients[0].1.set_info(car, |i| i.look = long.clone());
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.clients[1].1.remotes[&net].info.look, long[..MAX_LOOK_ITEMS].to_vec());
+}
+
 /// Vêtements : la tenue complète d'un personnage (64 éléments, la plus grosse
 /// permise) arrive chez l'autre joueur et chez celui qui rejoint après coup,
 /// malgré les pertes ; une liste trop longue est coupée par le serveur.

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nonovi_client::udp::UdpClient;
 use nonovi_client::Event;
-use nonovi_protocol::{EntityKind, PedAction, WorldInfo, MAX_OUTFIT_ITEMS, MAX_SHOTS_PER_ACTION};
+use nonovi_protocol::{EntityKind, PedAction, WorldInfo, MAX_LOOK_ITEMS, MAX_OUTFIT_ITEMS, MAX_SHOTS_PER_ACTION};
 use nonovi_sync::{Command, Mode};
 
 static INTERNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +100,9 @@ pub struct NvRemoteInfo {
     /// Joueur : 1 s'il a un point GPS sur sa carte, à `waypoint`.
     pub has_waypoint: i32,
     pub waypoint: NvVec3,
+    /// Véhicule : nombre d'éléments de son aspect (0 : inconnu), à lire avec
+    /// `nv_remote_look`.
+    pub look_count: u32,
 }
 
 #[repr(C)]
@@ -402,6 +405,22 @@ pub unsafe extern "C" fn nv_set_outfit(c: *mut NvClient, local_ref: u32, items: 
     })
 }
 
+/// Véhicule possédé : son aspect (`n` « mod items », au plus
+/// `MAX_LOOK_ITEMS` gardés). Envoyé seulement s'il change.
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_look(c: *mut NvClient, local_ref: u32, items: *const u32, n: u32) {
+    guard((), || {
+        let Some(c) = (unsafe { client(c) }) else { return };
+        let n = (n as usize).min(MAX_LOOK_ITEMS);
+        let list: Vec<u32> = if items.is_null() || n == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(items, n) }.to_vec()
+        };
+        c.udp.client.set_info(local_ref, |i| i.look = list);
+    })
+}
+
 /// Personnage possédé : assis comme passager dans le véhicule `vehicle`
 /// (identifiant réseau, 0 : nulle part) à la place `seat` (0 = premier passager).
 #[no_mangle]
@@ -456,6 +475,22 @@ pub unsafe extern "C" fn nv_remote_outfit(c: *mut NvClient, net_id: u32, out: *m
         let Some(c) = (unsafe { client(c) }) else { return 0 };
         let Some(r) = c.udp.client.remotes.get(&net_id) else { return 0 };
         let list = &r.info.outfit;
+        if !out.is_null() {
+            let k = list.len().min(cap as usize);
+            unsafe { std::ptr::copy_nonoverlapping(list.as_ptr(), out, k) };
+        }
+        list.len() as u32
+    })
+}
+
+/// Aspect du véhicule distant `net_id` : copie au plus `cap` éléments dans
+/// `out` et renvoie leur nombre total (0 si inconnu).
+#[no_mangle]
+pub unsafe extern "C" fn nv_remote_look(c: *mut NvClient, net_id: u32, out: *mut u32, cap: u32) -> u32 {
+    guard(0, || {
+        let Some(c) = (unsafe { client(c) }) else { return 0 };
+        let Some(r) = c.udp.client.remotes.get(&net_id) else { return 0 };
+        let list = &r.info.look;
         if !out.is_null() {
             let k = list.len().min(cap as usize);
             unsafe { std::ptr::copy_nonoverlapping(list.as_ptr(), out, k) };
@@ -534,6 +569,7 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             wanted: i32::from(r.info.wanted),
             has_waypoint: i32::from(r.info.waypoint.is_some()),
             waypoint: r.info.waypoint.map_or(NvVec3::default(), |[x, y, z]| NvVec3 { x, y, z }),
+            look_count: r.info.look.len() as u32,
         };
         1
     })

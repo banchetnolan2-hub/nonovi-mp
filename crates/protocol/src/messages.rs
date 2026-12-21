@@ -105,10 +105,19 @@ pub struct VehicleInfo {
     /// Joueur : point GPS posé sur sa carte (x, y, z), `None` : aucun. Les
     /// autres joueurs posent le même point sur leur carte.
     pub waypoint: Option<[f32; 3]>,
+    /// Véhicule : son aspect (peinture, jantes, pièces…), c'est-à-dire la
+    /// liste des « mod items » posés dessus (hachages 32 bits du jeu, lus par
+    /// VEHICLE::_GET_MOD_ITEMS_ON_VEHICLE), au plus `MAX_LOOK_ITEMS`. Deux
+    /// voitures du même modèle diffèrent sur ~55 éléments sur ~140 (doc VISE
+    /// re-deep/vehicles-driving-traffic §8). Vide : inconnu.
+    pub look: Vec<u32>,
 }
 
 /// Nombre maximal d'éléments de tenue transmis (une tenue complète en compte ~40).
 pub const MAX_OUTFIT_ITEMS: usize = 64;
+
+/// Nombre maximal d'éléments d'aspect d'un véhicule transmis (~140 en jeu).
+pub const MAX_LOOK_ITEMS: usize = 192;
 
 /// Mesures envoyées par un client pour le diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]

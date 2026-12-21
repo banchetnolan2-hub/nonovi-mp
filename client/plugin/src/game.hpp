@@ -399,6 +399,31 @@ public:
         if (coll != -1)
             (void)inv_.invoke_void(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, coll);
     }
+    // ---- aspect d'un véhicule -----------------------------------------------------------
+    // Doc VISE re-deep/vehicles-driving-traffic §8 (appelées en jeu 1.0.2.1) :
+    // l'aspect d'une voiture (peinture, jantes, pièces…) est la liste des
+    // « mod items » posés dessus. _GET_MOD_ITEMS_ON_VEHICLE(veh, &out) écrit
+    // dans out[0] un tableau de script de même forme que les listes de
+    // voisins : nombre en +0x08, taille d'un élément en +0x10, éléments dès
+    // +0x28, le hachage dans les 4 octets bas. _ADD_MOD_ITEM_TO_VEHICLE(veh,
+    // item, false) remplace ce qui occupe la même place ; on retire avec
+    // _REMOVE_MOD_ITEM_FROM_VEHICLE(veh, item). Enveloppes du SDK (Vehicle).
+    [[nodiscard]] std::vector<uint32_t> vehicle_look(NativeHandle veh) const
+    {
+        alignas(16) uint64_t buf[8]{};
+        if (!veh.valid() || !inv_.invoke_void(vise::natives::VEHICLE::_GET_MOD_ITEMS_ON_VEHICLE, veh, &buf[0]))
+            return {};
+        return read_u32_array(buf[0]);
+    }
+    void add_look_item(NativeHandle veh, uint32_t item) const
+    {
+        (void)vise::game::Vehicle(inv_, veh).add_mod_item(item, false);
+    }
+    void remove_look_item(NativeHandle veh, uint32_t item) const
+    {
+        (void)vise::game::Vehicle(inv_, veh).remove_mod_item(item);
+    }
+
     // Personnage propre : boue, eau, sang et sueur effacés. Natives « h-> »
     // marquées LIVE dans la doc VISE (re-deep/wardrobe-ped-models §3.2 ;
     // natives-verified pour CLEAR_PED_BLOOD_DAMAGE). Effet seulement dans mon
@@ -809,6 +834,29 @@ private:
             std::memcpy(&h, base + 0x28 + size_t{i} * 16, sizeof h);
             if (h.valid())
                 out.push_back(h);
+        }
+        return out;
+    }
+    // Tableau de script d'éléments dont le hachage est dans les 4 octets bas
+    // (même en-tête que read_entity_array, taille d'élément lue).
+    static std::vector<uint32_t> read_u32_array(uint64_t addr)
+    {
+        constexpr uint32_t kMaxCount = 256;
+        std::vector<uint32_t> out;
+        if (addr < 0x10000 || !readable(addr, 0x28))
+            return out;
+        const auto* base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(addr));
+        uint32_t count = 0, elem = 0;
+        std::memcpy(&count, base + 0x08, sizeof count);
+        std::memcpy(&elem, base + 0x10, sizeof elem);
+        if (elem < 4 || elem > 64 || count > kMaxCount || !readable(addr + 0x28, size_t{count} * elem))
+            return out;
+        out.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t v = 0;
+            std::memcpy(&v, base + 0x28 + size_t{i} * elem, sizeof v);
+            if (v != 0 && v != 0xFFFFFFFFu)
+                out.push_back(v);
         }
         return out;
     }

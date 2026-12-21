@@ -86,6 +86,7 @@ typedef struct nv_remote_info {
     int32_t wanted;         /* joueur : étoiles de recherche (0 à 6) */
     int32_t has_waypoint;   /* joueur : 1 s'il a un point GPS sur sa carte */
     nv_vec3 waypoint;       /* et sa position */
+    uint32_t look_count;    /* véhicule : éléments de son aspect (0 : inconnu), voir nv_remote_look */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -142,6 +143,9 @@ void nv_set_health(nv_client *c, uint32_t local_ref, float health, int32_t dead)
  * kit dans les 32 bits bas, variante dans les hauts ; 64 au plus). Envoyé
  * seulement s'ils changent. */
 void nv_set_outfit(nv_client *c, uint32_t local_ref, const uint64_t *items, uint32_t n);
+/* Véhicule possédé : son aspect (« mod items » posés dessus, hachages 32 bits ;
+ * 192 au plus). Envoyé seulement s'il change. */
+void nv_set_look(nv_client *c, uint32_t local_ref, const uint32_t *items, uint32_t n);
 /* Personnage possédé : passager du véhicule d'id réseau vehicle (0 : aucun), place seat (0 = premier passager). */
 void nv_set_passenger(nv_client *c, uint32_t local_ref, uint32_t vehicle, int32_t seat);
 /* Personnage possédé : arme en main (hachage du jeu, 0 : mains nues). Envoyé s'il change. */
@@ -160,6 +164,8 @@ void nv_send_action(nv_client *c, uint32_t local_ref, uint32_t flags, uint32_t s
                     float aim_yaw_deg);
 /* Tenue du personnage distant : copie au plus cap éléments dans out, renvoie leur nombre. */
 uint32_t nv_remote_outfit(nv_client *c, uint32_t net_id, uint64_t *out, uint32_t cap);
+/* Aspect du véhicule distant : copie au plus cap éléments dans out, renvoie leur nombre. */
+uint32_t nv_remote_look(nv_client *c, uint32_t net_id, uint32_t *out, uint32_t cap);
 /* Coup porté à la copie du personnage distant net_id (points de vie perdus chez nous). */
 void nv_damage(nv_client *c, uint32_t net_id, float amount);
 /* Hôte : heure (0-23, 0-59) et météo (hachages, transition 0 à 1) de son monde. */
