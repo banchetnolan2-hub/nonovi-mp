@@ -27,8 +27,10 @@ struct Args {
     server: SocketAddr,
     #[arg(long, default_value_t = 2)]
     count: usize,
-    #[arg(long, default_value = "")]
-    password: String,
+    /// Mot de passe du serveur. Sans cette option : celui de `nonovi.ini`
+    /// à côté du bot, sinon aucun.
+    #[arg(long)]
+    password: Option<String>,
     /// Durée de la session en secondes (0 = sans fin).
     #[arg(long, default_value_t = 30)]
     seconds: u64,
@@ -63,6 +65,19 @@ struct Args {
     /// Les personnages marchent à côté au lieu de conduire.
     #[arg(long)]
     walk: bool,
+    /// Avec --follow : tourner en rond près du joueur (ancien comportement)
+    /// au lieu de rouler derrière lui sur sa vraie trajectoire.
+    #[arg(long)]
+    circle: bool,
+}
+
+/// Mot de passe lu dans `nonovi.ini` à côté du programme (ligne `password=`).
+/// Le kit de l'hôte y range le même mot de passe que celui du jeu : serveur
+/// et bot le trouvent seuls, même lancés d'un double-clic sans option.
+fn password_from_ini() -> Option<String> {
+    let path = std::env::current_exe().ok()?.parent()?.join("nonovi.ini");
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().find_map(|l| l.trim().strip_prefix("password=").map(|p| p.trim().to_string()))
 }
 
 fn parse_hash(s: &str) -> Result<u64, String> {
@@ -93,6 +108,7 @@ struct Bot {
 fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
     let args = Args::parse();
+    let password = args.password.clone().or_else(password_from_ini).unwrap_or_default();
     let start = Instant::now();
     let mut bots = Vec::new();
     for i in 0..args.count {
@@ -100,7 +116,7 @@ fn main() -> std::io::Result<()> {
         socket.set_nonblocking(true)?;
         bots.push(Bot {
             socket,
-            client: Client::new(&format!("bot{}", i + 1), &args.password),
+            client: Client::new(&format!("bot{}", i + 1), &password),
             circle: Circle {
                 center: [60.0 * i as f32, 0.0, 30.0],
                 radius: 25.0 + 5.0 * i as f32,
@@ -120,6 +136,7 @@ fn main() -> std::io::Result<()> {
     let mut buf = [0u8; MAX_DATAGRAM + 1];
     let mut names: HashMap<ClientId, String> = HashMap::new();
     let mut anchor: Option<[f32; 3]> = None;
+    let mut history: VecDeque<Pose> = VecDeque::new();
     let mut human_model = None;
     loop {
         let now = Instant::now();
@@ -146,6 +163,9 @@ fn main() -> std::io::Result<()> {
                     }
                 }
             }
+        }
+        if args.follow {
+            record_human(&bots[0].client, &names, local_us, &mut history);
         }
         let ready = !args.follow || anchor.is_some();
         for (i, b) in bots.iter_mut().enumerate() {
@@ -178,7 +198,8 @@ fn main() -> std::io::Result<()> {
                 b.client.set_owned_state(*r, pos, rot, vel);
             }
             if let (Some(v), Some(p)) = (b.vehicle, b.player) {
-                let (pos, rot, vel) = b.circle.at(t);
+                let trail = if args.follow && !args.walk && !args.circle { human_trail(&history, i) } else { None };
+                let (pos, rot, vel) = trail.unwrap_or_else(|| b.circle.at(t));
                 b.client.set_owned_state(v, pos, rot, vel);
                 if args.follow && !args.walk {
                     // Au volant : le personnage suit le véhicule, et le serveur sait qui conduit.
@@ -199,6 +220,19 @@ fn main() -> std::io::Result<()> {
                 }
             }
             b.client.step_puppets(local_us, frame.as_secs_f32());
+            if b.client.link_lost(local_us) {
+                // Session perdue : nouveau port, nouvelle session, tout est repartagé.
+                if let Ok(sock) = UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.set_nonblocking(true).map(|_| s)) {
+                    tracing::warn!("{} : plus de réponse du serveur, reconnexion", b.client.name);
+                    b.socket = sock;
+                    b.client = b.client.fresh_session();
+                    b.vehicle = None;
+                    b.player = None;
+                    b.driver_sent = false;
+                    b.traffic.clear();
+                    b.delayed.clear();
+                }
+            }
             for bytes in b.client.tick(local_us) {
                 if !rng.gen_bool(args.loss) {
                     b.delayed.push_back((now + latency, false, bytes));
@@ -214,7 +248,17 @@ fn main() -> std::io::Result<()> {
             }
             for e in b.client.events.drain(..) {
                 match e {
-                    Event::Refused(r) => tracing::error!("{} refusé : {r:?}", b.client.name),
+                    Event::Refused(r) => tracing::error!(
+                        "{} refusé : {r:?}{}",
+                        b.client.name,
+                        match r {
+                            nonovi_protocol::RefuseReason::WrongPassword =>
+                                " (mot de passe différent de celui du serveur : lancez le serveur avec Lancer-serveur.bat)",
+                            nonovi_protocol::RefuseReason::WrongProtocol =>
+                                " (serveur d'une autre version : fermez les anciens serveurs)",
+                            _ => "",
+                        }
+                    ),
                     Event::Rejected(w) => tracing::warn!("{} rejeté : {w}", b.client.name),
                     Event::Connected(id) => tracing::info!("{} connecté (#{id})", b.client.name),
                     Event::PlayerJoined(id, name) => {
@@ -246,6 +290,51 @@ fn main() -> std::io::Result<()> {
 }
 
 /// Position et modèle du personnage du premier joueur humain vu par `c`.
+/// Pose du joueur humain : (heure, position, rotation, vitesse).
+type Pose = (u64, [f32; 3], [f32; 3], [f32; 3]);
+
+/// Avec --follow : le bot roule derrière le joueur humain, sur la trajectoire
+/// qu'il a suivie 1,5 s plus tôt (1 s de plus par bot), et s'arrête à quelques
+/// mètres derrière lui quand il s'arrête. C'est ce que ferait un ami qui suit :
+/// on voit ainsi la vraie fluidité d'une copie, pas un cercle qui saute.
+fn human_trail(history: &VecDeque<Pose>, i: usize) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    let &(now, here, here_rot, _) = history.back()?;
+    let behind = 1_500_000 + 1_000_000 * i as u64;
+    let target = now.saturating_sub(behind);
+    let past = history.iter().find(|p| p.0 >= target).unwrap_or(history.front()?);
+    let gap = 6.0 + 4.0 * i as f32;
+    let d = nonovi_sync::dist(past.1, here);
+    if d >= gap {
+        return Some((past.1, past.2, past.3));
+    }
+    // Trop près (joueur lent ou arrêté) : on reste à `gap` mètres derrière lui.
+    let dir = if d > 0.1 {
+        std::array::from_fn(|k| (past.1[k] - here[k]) / d)
+    } else {
+        let yaw = here_rot[2].to_radians();
+        [yaw.sin(), -yaw.cos(), 0.0]
+    };
+    Some((std::array::from_fn(|k| here[k] + dir[k] * gap), here_rot, [0.0; 3]))
+}
+
+/// Ajoute la pose actuelle du joueur humain (vue par le premier bot) à l'historique.
+fn record_human(c: &Client, names: &HashMap<ClientId, String>, local_us: u64, history: &mut VecDeque<Pose>) {
+    let Some(r) = c.remotes.values().find(|r| {
+        r.kind == EntityKind::Player && r.owner.and_then(|o| names.get(&o)).is_some_and(|n| !n.starts_with("bot"))
+    }) else {
+        return;
+    };
+    let t = c.render_time(local_us);
+    if let Some(s) = r.buffer.sample(t) {
+        if history.back().is_none_or(|p| t > p.0) {
+            history.push_back((t, s.pos, s.rot, s.vel));
+        }
+    }
+    while history.front().is_some_and(|p| t.saturating_sub(p.0) > 10_000_000) {
+        history.pop_front();
+    }
+}
+
 fn find_human(c: &Client, names: &HashMap<ClientId, String>) -> Option<([f32; 3], u64)> {
     c.remotes.values().find_map(|r| {
         let owner = r.owner?;
@@ -253,4 +342,40 @@ fn find_human(c: &Client, names: &HashMap<ClientId, String>) -> Option<([f32; 3]
         (human && r.kind == EntityKind::Player).then_some(())?;
         Some((r.puppet?.pos, r.model))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(speed: f32, secs: u64) -> VecDeque<Pose> {
+        (0..=secs * 30)
+            .map(|k| {
+                let t = k as f32 / 30.0;
+                ((t * 1e6) as u64, [speed * t, 0.0, 0.0], [0.0, 0.0, -90.0], [speed, 0.0, 0.0])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn trail_follows_the_path_1_5_s_behind() {
+        let h = line(10.0, 5);
+        let (pos, _, vel) = human_trail(&h, 0).unwrap();
+        assert!((pos[0] - 35.0).abs() < 0.5, "15 m derrière à 10 m/s : {pos:?}");
+        assert_eq!(vel, [10.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn trail_stops_behind_a_stopped_player() {
+        let mut h = line(10.0, 2);
+        let last = *h.back().unwrap();
+        for k in 1..=90 {
+            h.push_back((last.0 + k * 33_333, last.1, last.2, [0.0; 3]));
+        }
+        let (pos, _, vel) = human_trail(&h, 0).unwrap();
+        let d = nonovi_sync::dist(pos, last.1);
+        assert!((d - 6.0).abs() < 0.01, "6 m derrière : {d}");
+        assert!(pos[0] < last.1[0], "derrière, pas devant");
+        assert_eq!(vel, [0.0; 3]);
+    }
 }

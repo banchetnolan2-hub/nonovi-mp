@@ -9,6 +9,8 @@
 //      recalage, gel).
 #pragma once
 
+#include <chrono>
+
 #include "game.hpp"
 
 #include <nonovi_client.h>
@@ -70,6 +72,23 @@ private:
         bool frozen = false;
         bool seated = false; // ped copie assis dans une copie de véhicule
         double ownership_asked_s = -1; // dernière demande de propriété (véhicule)
+        int32_t owner = -1;            // joueur propriétaire
+        // Conducteur de la copie d'une voiture du trafic (play.cpp).
+        enum class Driver { None, Load, Create, Find, Live } dphase = Driver::None;
+        NativeHandle driver{};
+        uint64_t driver_model = 0;
+        double driver_since_s = 0;
+        int driver_tries = 0;
+        Vec3 driver_spawn{};
+        // Personnage copié : santé et marche (play.cpp).
+        bool health_ready = false;
+        int32_t last_hp = -1; // santé mesurée à l'image précédente (-1 : à mesurer)
+        bool dead = false;
+        float walk_blend = 0.0f;      // allure demandée (0 : arrêté)
+        double walk_sent_s = -1.0;    // dernière consigne de marche
+        Vec3 walk_check_pos{};        // contrôle : la consigne fait-elle avancer ?
+        double walk_check_s = -1.0;
+        Vec3 walk_check_target{};
     };
 
     struct Owned {
@@ -77,6 +96,8 @@ private:
         NativeHandle handle{};
         int32_t driver_sent = -2; // dernier conducteur annoncé (-2 : jamais)
         double unused_s = 0;      // temps depuis que je ne le conduis plus
+        bool driver_model_sent = false; // trafic (hôte) : modèle du conducteur annoncé
+        NativeHandle puppet_driver{};    // conducteur gardé d'une copie devenue mienne
     };
 
     // Monde de l'hôte (host_world.cpp).
@@ -95,7 +116,19 @@ private:
     void share_ambient(NativeHandle veh, uint64_t model);
     [[nodiscard]] int traffic_count() const;
 
+    // Partie jouable à deux (play.cpp).
+    void update_play();
+    void update_world_sync();
+    void update_my_health();
+    void update_proximity_ownership();
+    void update_drivers();
+    void update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd);
+    void on_damaged(float amount, int32_t from);
+    void on_world(const nv_event& e);
+    void drop_driver(Copy& c) const;
+
     void handle_events();
+    void log_status();
     void update_mine(double dt_s);
     void update_copies(double dt_s);
     void advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg);
@@ -109,6 +142,8 @@ private:
     nv_client* client_;
     Logger logger_;
     double now_s_ = 0;
+    double status_logged_s_ = 0;
+    std::chrono::steady_clock::time_point last_wall_{};
 
     int32_t my_id_ = -1;
     uint32_t my_ped_ref_ = 0;
@@ -137,6 +172,14 @@ private:
     int wide_clears_ = 0;  // dernier retrait global du trafic (invité)
     int guest_removed_ = 0;       // entités du jeu retirées chez l'invité
     int guest_removed_logged_ = 0;
+
+    // Partie jouable à deux (play.cpp).
+    double world_sent_s_ = -100.0;
+    bool world_applied_logged_ = false;
+    bool weather_frozen_ = false;
+    bool walk_disabled_ = false;  // la marche par consigne ne marche pas : retour au placement
+    int walk_failures_ = 0;
+    std::map<int32_t, Vec3> player_pos_; // id joueur -> position de sa copie (ou la mienne)
 };
 
 } // namespace nonovi

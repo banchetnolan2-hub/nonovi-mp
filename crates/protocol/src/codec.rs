@@ -1,4 +1,4 @@
-use crate::Packet;
+use crate::{EntityState, Message, Packet};
 
 /// Taille maximale d'un datagramme, sous la MTU courante d'Internet (1 500 octets)
 /// moins les en-têtes IP/UDP et une marge pour les VPN (Radmin, Hamachi, WireGuard).
@@ -20,6 +20,92 @@ pub fn encode(packet: &Packet) -> Result<Vec<u8>, CodecError> {
         return Err(CodecError::TooLarge(bytes.len()));
     }
     Ok(bytes)
+}
+
+/// Ce qu'un expéditeur envoie à un tick, avant découpe en datagrammes.
+pub struct Outbox {
+    pub reliable: Vec<(u32, Message)>,
+    pub acks: Vec<u32>,
+    /// Messages non fiables autres que les états (ping, pong, rapport...).
+    pub unreliable: Vec<Message>,
+    /// États des entités : répartis sur autant de datagrammes que nécessaire.
+    pub states: Vec<EntityState>,
+}
+
+/// Au plus autant d'états par datagramme (≈ 50 octets chacun).
+pub const STATES_PER_DATAGRAM: usize = 16;
+
+/// Découpe un envoi en datagrammes de [`MAX_DATAGRAM`] octets au plus.
+///
+/// Le premier datagramme porte les messages fiables, les acquittements et les
+/// autres messages non fiables ; les états sont répartis ensuite. Si un
+/// datagramme reste trop gros, on y met moitié moins d'états. `wrap` met des
+/// états sous forme de messages (un `State` chacun côté client, un `States`
+/// groupé côté serveur) ; `next_seq` donne le numéro de chaque datagramme.
+///
+/// Renvoie les datagrammes et le nombre de datagrammes impossibles à encoder
+/// (leur contenu fiable repartira plus tard ; c'est un bug s'il y en a).
+///
+/// Avant ce découpage, un hôte qui partageait plus de ~25 voitures produisait
+/// un datagramme trop gros qui n'était jamais envoyé : plus aucun état, ping
+/// ni acquittement ne partait.
+pub fn encode_split(
+    mut outbox: Outbox,
+    wrap: impl Fn(Vec<EntityState>) -> Vec<Message>,
+    mut next_seq: impl FnMut() -> u32,
+) -> (Vec<Vec<u8>>, u32) {
+    let (mut out, mut failed) = (Vec::new(), 0u32);
+    let mut first = true;
+    loop {
+        if !first && outbox.states.is_empty() {
+            break;
+        }
+        let head = first && !(outbox.reliable.is_empty() && outbox.acks.is_empty() && outbox.unreliable.is_empty());
+        if !head && outbox.states.is_empty() {
+            break;
+        }
+        let mut n = outbox.states.len().min(STATES_PER_DATAGRAM);
+        let encoded = loop {
+            let mut unreliable = if head { outbox.unreliable.clone() } else { Vec::new() };
+            if n > 0 {
+                unreliable.extend(wrap(outbox.states[..n].to_vec()));
+            }
+            let p = Packet {
+                protocol: crate::PROTOCOL_VERSION,
+                seq: 0,
+                reliable: if head { outbox.reliable.clone() } else { Vec::new() },
+                acks: if head { outbox.acks.clone() } else { Vec::new() },
+                unreliable,
+            };
+            match encode(&p) {
+                Ok(_) => break Some(p),
+                Err(_) if n > 1 => n /= 2,
+                Err(_) if n == 1 && head => n = 0,
+                Err(_) => break None,
+            }
+        };
+        match encoded {
+            Some(mut p) => {
+                p.seq = next_seq();
+                // Déjà vérifié ci-dessus : ne peut plus échouer.
+                if let Ok(b) = encode(&p) {
+                    out.push(b);
+                }
+            }
+            None => {
+                failed += 1;
+                n = n.max(1).min(outbox.states.len());
+            }
+        }
+        if head {
+            outbox.reliable.clear();
+            outbox.acks.clear();
+            outbox.unreliable.clear();
+        }
+        outbox.states.drain(..n);
+        first = false;
+    }
+    (out, failed)
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Packet, CodecError> {

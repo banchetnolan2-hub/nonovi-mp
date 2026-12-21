@@ -18,12 +18,12 @@ mod codec;
 mod messages;
 mod reliable;
 
-pub use codec::{decode, encode, CodecError, MAX_DATAGRAM};
+pub use codec::{decode, encode, encode_split, CodecError, Outbox, MAX_DATAGRAM, STATES_PER_DATAGRAM};
 pub use messages::*;
 pub use reliable::{ReliableReceiver, ReliableSender, RESEND_AFTER_US};
 
 /// Version du protocole. Un client d'une autre version est refusé.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// Port UDP par défaut du serveur.
 pub const DEFAULT_PORT: u16 = 7878;

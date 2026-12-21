@@ -46,9 +46,9 @@ constexpr double kGuestClearPeriod = 2.0;    // retrait global du trafic chez l'
 constexpr float kSweepRange = 90.0f;         // l'invité nettoie jusqu'à cette distance
 constexpr float kWideClearRadius = 400.0f;   // grande zone vidée par le jeu (invité)
 constexpr double kWideClearPeriod = 5.0;
-constexpr double kNearbyScanPeriod = 0.5;
+constexpr double kNearbyScanPeriod = 0.5;    // liste des entités autour de moi (s)
 constexpr double kGeneratorsPeriod = 2.0;    // générateurs de voitures garées (invité)
-constexpr float kGeneratorsHalf = 1000.0f;    // liste des entités autour de moi (s)
+constexpr float kGeneratorsHalf = 1000.0f;
 constexpr int kMaxRemovalsPerScan = 6;       // retraits par liste (invité)
 
 // Points de recherche autour de l'hôte (un par tick, à tour de rôle).
@@ -107,6 +107,14 @@ void Sync::update_role()
         r = st.host_id == st.client_id ? Role::Host : Role::Guest;
     if (r == role_)
         return;
+    if (role_ == Role::Guest) {
+        game_.set_traffic_cap(1.0f); // le jeu reprend son trafic normal
+        game_.enable_all_parked_generators();
+        if (weather_frozen_) {
+            game_.release_weather();
+            weather_frozen_ = false;
+        }
+    }
     role_ = r;
     if (r == Role::Host) {
         log("je suis l'hôte : mon trafic est partagé avec les autres");
@@ -207,6 +215,7 @@ void Sync::update_traffic_host()
     for (auto it = owned_.begin(); it != owned_.end();) {
         if (it->second.kind == NV_KIND_AMBIENT &&
             (!game_.exists(it->second.handle) || dist(game_.entity(it->second.handle).coords(), me) > kTrafficRange)) {
+            game_.remove(it->second.puppet_driver);
             nv_despawn(client_, it->first);
             it = owned_.erase(it);
         } else {
@@ -218,7 +227,23 @@ void Sync::update_traffic_host()
 void Sync::update_traffic_guest()
 {
     candidates_.clear();
+    game_.set_traffic_cap(0.0f);
     game_.suppress_traffic_this_frame();
+
+    // Voitures garées : générateurs éteints dans une boîte de 2 km autour de moi,
+    // dès le chargement et toutes les 2 s (la boîte suit mes déplacements).
+    if (my_ped_.valid() && now_s_ - generators_off_s_ >= kGeneratorsPeriod) {
+        generators_off_s_ = now_s_;
+        const Vec3 at = game_.entity(my_ped_).coords();
+        if (finite(at)) {
+            game_.set_parked_generators({at.x - kGeneratorsHalf, at.y - kGeneratorsHalf, at.z - 500.0f},
+                                        {at.x + kGeneratorsHalf, at.y + kGeneratorsHalf, at.z + 1000.0f}, false);
+            if (!generators_logged_) {
+                generators_logged_ = true;
+                log("monde de l'hôte : voitures garées coupées dans 1 km autour de moi");
+            }
+        }
+    }
     game_.suppress_peds_this_frame();
 
     // Le jeu remet parfois du trafic malgré la densité 0 : retrait global régulier.
@@ -242,6 +267,7 @@ void Sync::update_traffic_guest()
     if (!wide_clear_off_ && now_s_ - wide_clear_s_ >= kWideClearPeriod) {
         wide_clear_s_ = now_s_;
         game_.clear_area(me, kWideClearRadius);
+        game_.clear_all_ambient_types();
         if (wide_clears_++ == 0)
             log("monde de l'hôte : nettoyage de la zone autour de moi (400 m) toutes les 5 s");
     }

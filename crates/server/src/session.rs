@@ -31,7 +31,7 @@ impl Default for Config {
             max_players: 16,
             send_rate_hz: 30,
             near_distance_m: 300.0,
-            timeout_us: 10_000_000,
+            timeout_us: 20_000_000,
             max_entities_per_client: 32,
             orphan_timeout_us: 300_000_000,
             max_ambient: 48,
@@ -43,9 +43,13 @@ impl Default for Config {
 pub type Outgoing = (SocketAddr, Vec<u8>);
 
 const FAR_DIVIDER: u64 = 6;
-const STATES_PER_PACKET: usize = 20;
 const RELIABLE_PER_PACKET: usize = 16;
 const EVENT_LOG: usize = 200;
+/// Une session muette depuis plus longtemps est remplacée par une nouvelle
+/// connexion du même joueur (le client se déclare perdu au bout de 5 s).
+const REPLACE_SILENT_US: u64 = 3_000_000;
+/// Plus gros coup transmis (points de vie). Au-delà, c'est un bug de client, pas un tir.
+const MAX_HIT: f32 = 400.0;
 
 pub(crate) struct Client {
     pub id: ClientId,
@@ -88,6 +92,8 @@ pub struct Server {
     /// Le joueur dont le monde fait référence : le premier arrivé, puis le plus
     /// ancien des joueurs restants s'il part.
     pub(crate) host: Option<ClientId>,
+    /// Dernière heure et météo envoyées par l'hôte, pour les nouveaux venus.
+    world: Option<WorldInfo>,
     tick_count: u64,
     pub(crate) events: VecDeque<(u64, String)>,
     pub(crate) counters: diagnostics::ServerCounters,
@@ -102,6 +108,7 @@ impl Server {
             next_client_id: 1,
             next_net_id: 1,
             host: None,
+            world: None,
             tick_count: 0,
             events: VecDeque::new(),
             counters: Default::default(),
@@ -159,6 +166,22 @@ impl Server {
                 _ => None,
             });
             let Some((protocol, name, password)) = hello else { return Vec::new() };
+            // Reconnexion : le même joueur revient depuis un autre port alors que
+            // son ancienne session est muette. On remplace l'ancienne au lieu de
+            // refuser le nom (sinon il attendrait l'expiration complète).
+            if protocol == PROTOCOL_VERSION && password == self.cfg.password {
+                let stale = self
+                    .clients
+                    .values()
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(name.trim())
+                            && now_us.saturating_sub(c.last_heard_us) > REPLACE_SILENT_US
+                    })
+                    .map(|c| c.addr);
+                if let Some(old) = stale {
+                    self.drop_client(old, "reconnecté depuis une autre adresse", now_us);
+                }
+            }
             if let Some(reason) = self.check_hello(protocol, &name, &password) {
                 return self.refuse(from, reason, now_us);
             }
@@ -242,7 +265,7 @@ impl Server {
         }
         for (&net_id, e) in &self.entities {
             c.tx.push(Message::Spawned { net_id, kind: e.kind, model: e.model, owner: e.owner, local_ref: None });
-            if e.kind.is_vehicle() && e.info.version > 0 {
+            if e.info.version > 0 {
                 c.tx.push(Message::VehicleChanged { net_id, info: e.info.clone() });
             }
         }
@@ -252,6 +275,9 @@ impl Server {
             self.broadcast_reliable(Message::HostChanged { host: self.host }, None);
         }
         c.tx.push(Message::HostChanged { host: self.host });
+        if let Some(w) = self.world {
+            c.tx.push(Message::World(w));
+        }
         self.clients.insert(addr, c);
         let role = if self.host == Some(id) { ", hôte" } else { "" };
         self.log(now_us, format!("{name} (#{id}) connecté depuis {addr}{role}"));
@@ -306,7 +332,14 @@ impl Server {
                 }
                 let net_id = self.next_net_id;
                 self.next_net_id += 1;
-                let info = VehicleInfo { version: 0, body_health: 1000.0, engine_health: 1000.0, seats: vec![] };
+                let info = VehicleInfo {
+                    version: 0,
+                    body_health: 1000.0,
+                    engine_health: 1000.0,
+                    seats: vec![],
+                    health: 1.0,
+                    ..VehicleInfo::default()
+                };
                 self.entities.insert(
                     net_id,
                     Entity {
@@ -411,6 +444,33 @@ impl Server {
                 self.entities.remove(&net_id);
                 self.broadcast_reliable(Message::Despawned { net_id }, None);
                 self.log(now_us, format!("#{me} supprime l'entité {net_id}"));
+            }
+            Message::Damage { net_id, amount, .. } => {
+                // Un coup porté à la copie d'un personnage : transmis à son propriétaire.
+                let Some(e) = self.entities.get(&net_id) else { return };
+                if e.kind != EntityKind::Player || !(amount.is_finite() && amount > 0.0) {
+                    return self.reject(from, format!("coup invalide sur l'entité {net_id}"), now_us);
+                }
+                // Un vrai coup ne dépasse jamais MAX_HIT, et un mort ne reçoit plus
+                // de coups : sinon un client bogué peut tuer un joueur en boucle.
+                if amount > MAX_HIT || e.info.dead {
+                    return;
+                }
+                let Some(owner) = e.owner.filter(|o| *o != me) else { return };
+                if let Some(c) = self.clients.values_mut().find(|c| c.id == owner) {
+                    c.tx.push(Message::Damage { net_id, amount, from: Some(me) });
+                }
+            }
+            Message::World(w) => {
+                if self.host != Some(me) {
+                    return self.reject(
+                        from,
+                        "heure et météo envoyées par un joueur qui n'est pas l'hôte".into(),
+                        now_us,
+                    );
+                }
+                self.world = Some(w);
+                self.broadcast_reliable(Message::World(w), Some(me));
             }
             Message::Bye => self.drop_client(from, "départ", now_us),
             // Messages serveur -> client reçus d'un client : ignorés.
@@ -542,46 +602,33 @@ impl Server {
         // 4. Assemblage des datagrammes.
         let mut out = Vec::new();
         for c in self.clients.values_mut() {
-            let mut reliable = c.tx.due(now_us, RELIABLE_PER_PACKET);
-            let mut acks = c.rx.take_acks();
+            let reliable = c.tx.due(now_us, RELIABLE_PER_PACKET);
+            let acks = c.rx.take_acks();
             let mut unreliable = std::mem::take(&mut c.unreliable_out);
             unreliable.extend(c.pending_pongs.drain(..).map(|(client_time_us, server_recv_us)| Message::Pong {
                 client_time_us,
                 server_recv_us,
                 server_send_us: now_us,
             }));
-            let mut states: Vec<EntityState> = std::mem::take(&mut c.states_out).into_values().collect();
-            loop {
-                let take = states.len().min(STATES_PER_PACKET);
-                if !states.is_empty() {
-                    unreliable.push(Message::States(states.drain(..take).collect()));
-                }
-                if reliable.is_empty() && acks.is_empty() && unreliable.is_empty() {
-                    break;
-                }
-                c.seq_out = c.seq_out.wrapping_add(1);
-                let p = Packet {
-                    protocol: PROTOCOL_VERSION,
-                    seq: c.seq_out,
-                    reliable: std::mem::take(&mut reliable),
-                    acks: std::mem::take(&mut acks),
-                    unreliable: std::mem::take(&mut unreliable),
-                };
-                match encode(&p) {
-                    Ok(bytes) => {
-                        c.stats.bytes_out += bytes.len() as u64;
-                        self.counters.bytes_out += bytes.len() as u64;
-                        out.push((c.addr, bytes));
-                    }
-                    Err(e) => {
-                        // Ne devrait pas arriver avec les limites ci-dessus : on le signale.
-                        self.counters.encode_errors += 1;
-                        tracing::warn!("paquet pour #{} non envoyé : {e}", c.id);
-                    }
-                }
-                if states.is_empty() {
-                    break;
-                }
+            let states: Vec<EntityState> = std::mem::take(&mut c.states_out).into_values().collect();
+            let seq = &mut c.seq_out;
+            let (datagrams, failed) = encode_split(
+                Outbox { reliable, acks, unreliable, states },
+                |s| vec![Message::States(s)],
+                || {
+                    *seq = seq.wrapping_add(1);
+                    *seq
+                },
+            );
+            if failed > 0 {
+                // Ne devrait pas arriver : le découpage s'adapte à la taille.
+                self.counters.encode_errors += u64::from(failed);
+                tracing::warn!("{failed} paquet(s) pour #{} non envoyé(s) : trop gros", c.id);
+            }
+            for bytes in datagrams {
+                c.stats.bytes_out += bytes.len() as u64;
+                self.counters.bytes_out += bytes.len() as u64;
+                out.push((c.addr, bytes));
             }
         }
         out
