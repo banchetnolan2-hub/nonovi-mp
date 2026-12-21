@@ -104,6 +104,12 @@ public:
     void set_return_after_death(bool on) { return_after_death_ = on; }
     void set_share_waypoint(bool on) { share_waypoint_ = on; }
     void set_nametags(bool on) { nametags_ = on; }
+    // Onglet Perso (wardrobe.cpp, depuis le tick) : ma tenue vient de changer,
+    // on la relit et la renvoie tout de suite au lieu d'attendre la relecture
+    // régulière. player_outfit : tenue d'un autre joueur telle qu'elle est
+    // déjà mise sur sa copie dans mon jeu (vide si pas encore).
+    void outfit_changed();
+    [[nodiscard]] std::vector<uint64_t> player_outfit(int32_t player_id) const;
 
 private:
     // Étapes de création d'une copie (aucune n'attend : chaque tick avance d'un pas).

@@ -399,6 +399,19 @@ public:
         if (coll != -1)
             (void)inv_.invoke_void(vise::natives::MISC::_RELEASE_OUTFIT_COLLECTION, coll);
     }
+    // Personnage propre : boue, eau, sang et sueur effacés. Natives « h-> »
+    // marquées LIVE dans la doc VISE (re-deep/wardrobe-ped-models §3.2 ;
+    // natives-verified pour CLEAR_PED_BLOOD_DAMAGE). Effet seulement dans mon
+    // jeu : la saleté ne fait pas partie de la tenue partagée.
+    void clean_ped(NativeHandle ped) const
+    {
+        if (!ped.valid())
+            return;
+        (void)inv_.invoke_void(vise::natives::PED::CLEAR_PED_ENV_DIRT, ped);
+        (void)inv_.invoke_void(vise::natives::PED::CLEAR_PED_WETNESS, ped);
+        (void)inv_.invoke_void(vise::natives::PED::CLEAR_PED_BLOOD_DAMAGE, ped);
+        (void)inv_.invoke_void(vise::natives::PED::_CLEAR_PED_SWEAT, ped);
+    }
 
     // ---- arme en main -----------------------------------------------------------------
     // Lecture : WEAPON::GET_CURRENT_PED_WEAPON (essayée en jeu, doc VISE

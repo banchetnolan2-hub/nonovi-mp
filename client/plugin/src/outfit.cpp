@@ -64,6 +64,21 @@ void Sync::update_my_outfit()
         std::to_string(my_outfit_.size()) + " éléments)");
 }
 
+void Sync::outfit_changed()
+{
+    // Relue une demi-seconde plus tard : le temps que le jeu ait habillé le
+    // personnage. La comparaison avec my_outfit_ évite un envoi inutile.
+    outfit_read_s_ = now_s_ - kReadPeriod + 0.5;
+}
+
+std::vector<uint64_t> Sync::player_outfit(int32_t player_id) const
+{
+    for (const auto& [net_id, c] : copies_)
+        if (c.kind == NV_KIND_PLAYER && c.owner == player_id && !c.outfit_applied.empty())
+            return c.outfit_applied;
+    return {};
+}
+
 void Sync::drop_outfit(Copy& c) const
 {
     game_.release_outfit(c.outfit_coll);
