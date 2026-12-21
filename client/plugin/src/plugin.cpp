@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdlib>
 #include <cstdio>
 #include <filesystem>
@@ -48,6 +49,8 @@ struct Config {
     std::string name = "Joueur";
     std::string password;
     bool hud = true;
+    bool nametags = true;       // pseudos au-dessus des têtes des autres joueurs
+    bool share_waypoint = true; // point GPS partagé avec les autres joueurs
     bool land_on_host = true;   // invité : placé à côté de l'hôte en arrivant
     bool puppet_driving = true; // volant tourné et consigne pour les conducteurs des copies
     bool replay_shots = true;   // tirs des autres montrés sur leur copie
@@ -58,10 +61,18 @@ struct Config {
 
 // Une ligne du menu F2.
 struct MenuRow {
-    enum class Kind { GoTo, LandToggle, HudToggle, Connect, Leave, Close } kind;
+    enum class Kind { GoTo, LandToggle, HudToggle, TagsToggle, Connect, Leave, Close } kind;
     std::string label;
     int32_t player = -1;
     bool enabled = true;
+    std::string detail; // à droite (distance)
+    std::string badge;  // pastille (« HÔTE »)
+    int toggle = -1;    // interrupteur : -1 aucun, 0 non, 1 oui
+
+    MenuRow(Kind k, std::string text, int32_t p = -1, bool on = true)
+        : kind(k), label(std::move(text)), player(p), enabled(on)
+    {
+    }
 };
 
 struct State {
@@ -81,6 +92,8 @@ struct State {
     // Menu F2 : touches lues sur le thread de la fenêtre, actions faites dans le tick.
     std::atomic<bool> menu_open{false};
     std::atomic<int> menu_sel{0};
+    std::atomic<int> menu_tab{0};          // onglet : joueurs, diagnostic, réglages
+    std::atomic<bool> tags_visible{true};  // pseudos au-dessus des têtes
     std::atomic<int32_t> pending_go_to{-1};
     std::atomic<int> pending_land{-1}; // -1 : rien, 0 ou 1 : nouveau choix
     // Question au lancement « rejoindre la partie ? » (ask_on_start) :
@@ -165,6 +178,10 @@ Config read_config()
             cfg.password = value;
         else if (key == "hud")
             cfg.hud = value != "0";
+        else if (key == "nametags")
+            cfg.nametags = value != "0";
+        else if (key == "share_waypoint")
+            cfg.share_waypoint = value != "0";
         else if (key == "land_on_host")
             cfg.land_on_host = value != "0";
         else if (key == "ask_on_start")
@@ -203,6 +220,7 @@ void connect()
     g.sync->set_replay_shots(g.cfg.replay_shots);
     g.sync->set_puppet_driving(g.cfg.puppet_driving);
     g.sync->set_return_after_death(g.cfg.return_after_death);
+    g.sync->set_share_waypoint(g.cfg.share_waypoint);
 }
 
 void start()
@@ -278,6 +296,7 @@ void VISE_CALL on_tick(void*, double dt)
         }
         if (const int32_t to = g.pending_go_to.exchange(-1); to >= 0)
             g.sync->go_to_player(to);
+        g.sync->set_nametags(g.tags_visible.load());
         g.sync->tick(dt);
         auto snap = g.sync->snapshot();
         std::lock_guard lock(g.hud_mutex);
@@ -289,107 +308,361 @@ void VISE_CALL on_tick(void*, double dt)
     }
 }
 
-// ---- affichage de diagnostic -------------------------------------------------
+// ---- affichage : thème commun ----------------------------------------------------------
+//
+// Tout ce qui est dessiné (cadre F7, menu F2, question du lancement, annonces,
+// pseudos) passe par Ui : mêmes couleurs, mêmes coins arrondis, mêmes tailles
+// de texte. Texte en pixels et en gras quand VISE le permet (ABI 1.8), dégradés
+// quand il les a (ABI 1.10) ; sinon on retombe sur le texte et les rectangles
+// simples, sans rien perdre.
 
-void text(const vise_draw_api_v1* d, float x, float y, const std::string& s, float r, float gr, float b)
+struct Color {
+    float r, g, b, a;
+    [[nodiscard]] Color alpha(float k) const { return {r, g, b, a * k}; }
+};
+
+namespace theme {
+constexpr Color kPanel{0.055f, 0.06f, 0.09f, 0.93f};
+constexpr Color kPanelSoft{0.10f, 0.11f, 0.16f, 0.95f};
+constexpr Color kLine{1.0f, 1.0f, 1.0f, 0.08f};
+constexpr Color kText{0.95f, 0.95f, 0.97f, 1.0f};
+constexpr Color kMuted{0.62f, 0.64f, 0.72f, 1.0f};
+constexpr Color kPink{1.0f, 0.31f, 0.60f, 1.0f};   // accent (coucher de soleil)
+constexpr Color kOrange{1.0f, 0.58f, 0.26f, 1.0f};
+constexpr Color kViolet{0.47f, 0.36f, 1.0f, 1.0f};
+constexpr Color kGood{0.33f, 0.88f, 0.56f, 1.0f};
+constexpr Color kWarn{1.0f, 0.75f, 0.28f, 1.0f};
+constexpr Color kBad{1.0f, 0.38f, 0.38f, 1.0f};
+constexpr float kRound = 10.0f;
+} // namespace theme
+
+class Ui {
+public:
+    explicit Ui(const vise_draw_api_v1* d) : d_(d)
+    {
+        px_ = d->size >= offsetof(vise_draw_api_v1, measure_text_px) + sizeof(void*) && d->draw_text_px &&
+              d->measure_text_px;
+        gradient_ = d->size >= offsetof(vise_draw_api_v1, draw_rect_gradient) + sizeof(void*) &&
+                    d->draw_rect_gradient;
+    }
+    [[nodiscard]] float w() const { return d_->viewport_width; }
+    [[nodiscard]] float h() const { return d_->viewport_height; }
+
+    void rect(float x, float y, float rw, float rh, Color c, float round = theme::kRound) const
+    {
+        d_->draw_rect(d_->ctx, x, y, rw, rh, c.r, c.g, c.b, c.a, round);
+    }
+    void outline(float x, float y, float rw, float rh, Color c, float round = theme::kRound, float t = 1.5f) const
+    {
+        d_->draw_rect_outline(d_->ctx, x, y, rw, rh, c.r, c.g, c.b, c.a, round, t);
+    }
+    // Dégradé gauche -> droite (sans coins arrondis : le dégradé n'en a pas).
+    void hgrad(float x, float y, float rw, float rh, Color a, Color b) const
+    {
+        if (gradient_)
+            d_->draw_rect_gradient(d_->ctx, x, y, rw, rh, a.r, a.g, a.b, a.a, b.r, b.g, b.b, b.a,
+                                   VISE_GRADIENT_HORIZONTAL);
+        else
+            rect(x, y, rw, rh, a, 0);
+    }
+    void line(float x1, float y1, float x2, float y2, Color c, float t = 1.0f) const
+    {
+        d_->draw_line(d_->ctx, x1, y1, x2, y2, c.r, c.g, c.b, c.a, t);
+    }
+    // size en pixels ; weight 0 normal, 1 demi-gras, 2 gras.
+    void text(float x, float y, const std::string& s, float size, Color c, int32_t align = VISE_TEXT_ALIGN_LEFT,
+              int32_t weight = VISE_TEXT_WEIGHT_REGULAR) const
+    {
+        if (px_)
+            d_->draw_text_px(d_->ctx, x, y, vise::view(s), size, weight, c.r, c.g, c.b, c.a, align);
+        else
+            d_->draw_text(d_->ctx, x, y, vise::view(s), size / 16.0f, c.r, c.g, c.b, c.a, align);
+    }
+    // Texte avec une ombre douce : lisible sur n'importe quel décor.
+    void text_shadow(float x, float y, const std::string& s, float size, Color c,
+                     int32_t align = VISE_TEXT_ALIGN_LEFT, int32_t weight = VISE_TEXT_WEIGHT_REGULAR) const
+    {
+        text(x + 1.5f, y + 1.5f, s, size, Color{0, 0, 0, 0.75f * c.a}, align, weight);
+        text(x, y, s, size, c, align, weight);
+    }
+    [[nodiscard]] float measure(const std::string& s, float size, int32_t weight = VISE_TEXT_WEIGHT_REGULAR) const
+    {
+        float tw = 0, th = 0;
+        if (px_)
+            d_->measure_text_px(d_->ctx, vise::view(s), size, weight, &tw, &th);
+        else
+            d_->measure_text(d_->ctx, vise::view(s), size / 16.0f, &tw, &th);
+        return tw > 0 ? tw : 0.55f * size * static_cast<float>(s.size());
+    }
+    // Pastille : texte sur fond arrondi.
+    float pill(float x, float y, const std::string& s, float size, Color bg, Color fg) const
+    {
+        const float pw = measure(s, size, VISE_TEXT_WEIGHT_SEMIBOLD) + size;
+        rect(x, y, pw, size * 1.45f, bg, size * 0.72f);
+        text(x + size * 0.5f, y + size * 0.18f, s, size, fg, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
+        return pw;
+    }
+    // Barre « en-tête » du thème : dégradé rose -> violet, filet orange dessous.
+    void header(float x, float y, float rw, float rh) const
+    {
+        rect(x, y, rw, rh, theme::kPink.alpha(0.95f), theme::kRound);
+        hgrad(x + theme::kRound, y, rw - 2 * theme::kRound, rh, theme::kPink, theme::kViolet);
+        rect(x + rw - theme::kRound * 2, y, theme::kRound * 2, rh, theme::kViolet, theme::kRound);
+        rect(x, y + rh - 3, rw, 3, theme::kOrange, 0);
+    }
+
+private:
+    const vise_draw_api_v1* d_;
+    bool px_ = false;
+    bool gradient_ = false;
+};
+
+Color quality(float v, float good, float ok) { return v <= good ? theme::kGood : v <= ok ? theme::kWarn : theme::kBad; }
+
+std::string fmt(const char* f, double v)
 {
-    d->draw_text(d->ctx, x, y, vise::view(s), 1.0f, r, gr, b, 1.0f, VISE_TEXT_ALIGN_LEFT);
+    char b[64];
+    std::snprintf(b, sizeof b, f, v);
+    return b;
 }
 
 // ---- menu F2 ---------------------------------------------------------------------
 
-std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s)
+enum Tab : int { kTabPlayers = 0, kTabDiag = 1, kTabSettings = 2, kTabCount = 3 };
+const char* const kTabNames[kTabCount] = {"Joueurs", "Diagnostic", "Réglages"};
+
+std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s, int tab)
 {
     std::vector<MenuRow> rows;
     char buf[160];
-    if (g.solo.load()) { // a choisi de jouer seul au lancement
-        rows.push_back({MenuRow::Kind::Connect, "Rejoindre la partie (" + g.cfg.server + ")"});
-        rows.push_back({MenuRow::Kind::HudToggle,
-                        std::string("Diagnostic (F7) : ") + (g.hud_visible.load() ? "affiché" : "masqué")});
-        rows.push_back({MenuRow::Kind::Close, "Fermer le menu"});
-        return rows;
+    const bool solo = g.solo.load() || !g.client;
+    if (tab == kTabPlayers) {
+        if (solo) {
+            rows.push_back({MenuRow::Kind::Connect, "Rejoindre la partie"});
+        } else {
+            for (const auto& p : s.players) {
+                if (p.me)
+                    continue;
+                if (p.located)
+                    std::snprintf(buf, sizeof buf, "Aller vers %s", p.name.c_str());
+                else
+                    std::snprintf(buf, sizeof buf, "Aller vers %s (position pas encore reçue)", p.name.c_str());
+                MenuRow r{MenuRow::Kind::GoTo, buf, p.id, p.located};
+                r.detail = p.located ? fmt("%.0f m", p.dist_m) : "";
+                r.badge = p.host ? "HÔTE" : "";
+                rows.push_back(std::move(r));
+            }
+            if (rows.empty())
+                rows.push_back({MenuRow::Kind::GoTo, "Personne d'autre dans la partie pour l'instant", -1, false});
+            rows.push_back({MenuRow::Kind::Leave, "Quitter la partie (jouer seul)"});
+        }
+    } else if (tab == kTabSettings) {
+        MenuRow land{MenuRow::Kind::LandToggle, "Atterrir à côté de l'hôte en arrivant"};
+        land.toggle = s.land_on_host ? 1 : 0;
+        rows.push_back(land);
+        MenuRow tags{MenuRow::Kind::TagsToggle, "Pseudos au-dessus des têtes"};
+        tags.toggle = g.tags_visible.load() ? 1 : 0;
+        rows.push_back(tags);
+        MenuRow hud{MenuRow::Kind::HudToggle, "Cadre NonoVI en haut à gauche (F7)"};
+        hud.toggle = g.hud_visible.load() ? 1 : 0;
+        rows.push_back(hud);
     }
-    for (const auto& p : s.players) {
-        if (p.me)
-            continue;
-        const char* host = p.host ? " (hôte)" : "";
-        if (p.located)
-            std::snprintf(buf, sizeof buf, "Aller vers %s%s   à %.0f m", p.name.c_str(), host, p.dist_m);
-        else
-            std::snprintf(buf, sizeof buf, "Aller vers %s%s   (position pas encore reçue)", p.name.c_str(), host);
-        rows.push_back({MenuRow::Kind::GoTo, buf, p.id, p.located});
-    }
-    if (rows.empty())
-        rows.push_back({MenuRow::Kind::GoTo, "Personne d'autre dans la partie pour l'instant", -1, false});
-    rows.push_back({MenuRow::Kind::LandToggle,
-                    std::string("Atterrir chez l'hôte en arrivant : ") + (s.land_on_host ? "OUI" : "NON")});
-    rows.push_back({MenuRow::Kind::HudToggle,
-                    std::string("Diagnostic (F7) : ") + (g.hud_visible.load() ? "affiché" : "masqué")});
-    rows.push_back({MenuRow::Kind::Leave, "Quitter la partie (jouer seul)"});
     rows.push_back({MenuRow::Kind::Close, "Fermer le menu"});
     return rows;
 }
 
-void draw_menu(const vise_draw_api_v1* d, const nonovi::HudSnapshot& s)
+// Carte de mesure de la page diagnostic : titre, grande valeur colorée, détail.
+void metric(const Ui& ui, float x, float y, float cw, const std::string& title, const std::string& value,
+            const std::string& sub, Color c)
 {
-    const auto rows = menu_rows(s);
-    const int sel = std::clamp(g.menu_sel.load(), 0, static_cast<int>(rows.size()) - 1);
-    std::vector<std::pair<std::string, int>> head; // texte, couleur
-    head.emplace_back("NonoVI : menu", 1);
-    const auto& st = s.status;
-    char buf[160];
-    if (!st.connected)
-        head.emplace_back("pas connecté au serveur", 2);
-    else {
-        std::snprintf(buf, sizeof buf, "%s   ping %.0f ms   %zu joueur(s)",
-                      s.role == 1 ? "je suis l'hôte" : s.role == 2 ? "je suis dans le monde de l'hôte" : "connecté",
-                      st.rtt_ms, s.players.size());
-        head.emplace_back(buf, 0);
-    }
-    if (!s.travel.empty())
-        head.emplace_back(s.travel, 2);
+    ui.rect(x, y, cw, 92, theme::kPanelSoft, 10);
+    ui.rect(x, y + 12, 4, 68, c, 2);
+    ui.text(x + 16, y + 10, title, 15, theme::kMuted, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
+    ui.text(x + 16, y + 32, value, 30, c, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_BOLD);
+    ui.text(x + 16, y + 68, sub, 13, theme::kMuted);
+}
 
-    const float scale = 1.25f;
-    float w = 0, h = 0;
-    d->measure_text(d->ctx, vise::view("Ag"), scale, &w, &h);
-    const float line_h = (h > 0 ? h : 20.0f) + 6.0f;
-    const float box_w = 640.0f;
-    const float total = line_h * static_cast<float>(head.size() + rows.size() + 2);
-    const float x = std::max(20.0f, d->viewport_width * 0.5f - box_w * 0.5f);
-    float y = std::max(20.0f, d->viewport_height * 0.30f);
-    d->draw_rect(d->ctx, x - 14, y - 10, box_w + 28, total + 20, 0.02f, 0.02f, 0.06f, 0.85f, 8);
-    for (const auto& [t, c] : head) {
-        const float r = c == 1 ? 0.55f : c == 2 ? 1.0f : 0.85f;
-        const float gr = c == 1 ? 0.95f : c == 2 ? 0.8f : 0.85f;
-        const float b = c == 1 ? 0.55f : c == 2 ? 0.35f : 0.85f;
-        d->draw_text(d->ctx, x, y, vise::view(t), scale, r, gr, b, 1.0f, VISE_TEXT_ALIGN_LEFT);
-        y += line_h;
+float draw_diag_page(const Ui& ui, const nonovi::HudSnapshot& s, float x, float y, float pw)
+{
+    const auto& st = s.status;
+    if (!st.connected) {
+        ui.text(x, y, g.solo.load() ? "Tu joues seul : rejoins la partie (onglet Joueurs) pour voir les mesures."
+                                    : "Pas encore connecté au serveur " + g.cfg.server + ".",
+                17, theme::kWarn);
+        return y + 34;
     }
-    y += line_h * 0.5f;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const bool on = static_cast<int>(i) == sel;
+    const float gap = 12;
+    const float cw = (pw - 3 * gap) / 4;
+    metric(ui, x, y, cw, "PING", fmt("%.0f ms", st.rtt_ms), "aller-retour au serveur", quality(st.rtt_ms, 80, 150));
+    metric(ui, x + (cw + gap), y, cw, "RETARD", fmt("%.0f ms", st.delay_ms), fmt("gigue %.0f ms", st.jitter_ms),
+           quality(st.delay_ms, 150, 260));
+    metric(ui, x + 2 * (cw + gap), y, cw, "PERTES", fmt("%.1f %%", st.loss_pct), "paquets perdus (2 s)",
+           quality(st.loss_pct, 2, 8));
+    metric(ui, x + 3 * (cw + gap), y, cw, "RÉCEPTION", fmt("%.0f /s", st.recv_hz), "paquets reçus",
+           st.recv_hz >= 20 ? theme::kGood : st.recv_hz >= 10 ? theme::kWarn : theme::kBad);
+    y += 92 + 16;
+
+    // Détails sur deux colonnes.
+    const auto row = [&](float cx, float cy, const std::string& k, const std::string& v, Color c) {
+        ui.text(cx, cy, k, 15, theme::kMuted);
+        ui.text(cx + pw * 0.5f - 24, cy, v, 15, c, VISE_TEXT_ALIGN_RIGHT, VISE_TEXT_WEIGHT_SEMIBOLD);
+    };
+    const float c1 = x, c2 = x + pw * 0.5f + 12;
+    char b[96];
+    const char* role = s.role == 1 ? "hôte (mon monde)" : s.role == 2 ? "invité (monde de l'hôte)" : "inconnu";
+    row(c1, y, "Rôle", role, theme::kText);
+    std::snprintf(b, sizeof b, "%u à moi, %u des autres", st.owned, st.remotes);
+    row(c2, y, "Entités", b, theme::kText);
+    y += 24;
+    std::snprintf(b, sizeof b, "%d en jeu, %d en création", s.copies_live, s.copies_pending);
+    row(c1, y, "Copies", b, s.copies_failed > 0 ? theme::kWarn : theme::kText);
+    row(c2, y, "Trafic partagé", std::to_string(s.traffic) + " voitures", theme::kText);
+    y += 24;
+    row(c1, y, "Écart max", fmt("%.2f m", st.max_error_m), quality(st.max_error_m, 1.0f, 4.0f));
+    std::snprintf(b, sizeof b, "%u recalages, %u figées", st.snaps, st.stale);
+    row(c2, y, "Corrections", b, (st.snaps > 0 || st.stale > 0) ? theme::kWarn : theme::kGood);
+    y += 24;
+    std::snprintf(b, sizeof b, "%d gestes, %d coups, %d tirs", s.acts_replayed, s.punches_replayed, s.shots_replayed);
+    row(c1, y, "Rejoués", b, theme::kText);
+    row(c2, y, "Erreurs", fmt("%.0f", static_cast<double>(st.io_errors + st.internal_errors)),
+        (st.io_errors + st.internal_errors) > 0 ? theme::kBad : theme::kGood);
+    y += 30;
+    ui.line(x, y, x + pw, y, theme::kLine);
+    y += 10;
+    ui.text(x, y, "Derniers événements", 14, theme::kMuted, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
+    y += 22;
+    const size_t from = s.recent.size() > 4 ? s.recent.size() - 4 : 0;
+    for (size_t i = from; i < s.recent.size(); ++i) {
+        std::string t = s.recent[i];
+        if (t.size() > 96)
+            t = t.substr(0, 93) + "...";
+        ui.text(x, y, t, 14, theme::kText.alpha(0.85f));
+        y += 20;
+    }
+    return y + 6;
+}
+
+void draw_menu(const Ui& ui, const nonovi::HudSnapshot& s)
+{
+    const int tab = std::clamp(g.menu_tab.load(), 0, kTabCount - 1);
+    const auto rows = menu_rows(s, tab);
+    const int sel = std::clamp(g.menu_sel.load(), 0, static_cast<int>(rows.size()) - 1);
+    const float pw = std::min(760.0f, ui.w() - 40);
+    const float x = (ui.w() - pw) * 0.5f;
+    const float top = std::max(20.0f, ui.h() * 0.14f);
+    const float pad = 24;
+
+    // Hauteur du contenu, pour dessiner le fond d'abord.
+    const float row_h = 44;
+    float content = tab == kTabDiag ? 330.0f : 0.0f;
+    content += row_h * static_cast<float>(rows.size()) + 8;
+    const float head_h = 74, tabs_h = 48, foot_h = 40;
+    const float ph = head_h + tabs_h + content + foot_h + 12;
+    ui.rect(x + 6, top + 8, pw, ph, Color{0, 0, 0, 0.35f}, theme::kRound + 4); // ombre
+    ui.rect(x, top, pw, ph, theme::kPanel, theme::kRound + 4);
+    ui.header(x, top, pw, head_h);
+    ui.text_shadow(x + pad, top + 12, "NonoVI", 30, theme::kText, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_BOLD);
+
+    // Sous-titre : état de la connexion.
+    const auto& st = s.status;
+    std::string sub;
+    Color dot = theme::kMuted;
+    if (g.solo.load() || !g.client) {
+        sub = "Tu joues seul";
+    } else if (!st.connected) {
+        sub = "Connexion à " + g.cfg.server + "...";
+        dot = theme::kWarn;
+    } else {
+        sub = (s.role == 1 ? "Tu es l'hôte" : s.role == 2 ? "Dans le monde de l'hôte" : "Connecté") +
+              std::string("  ·  ") + std::to_string(s.players.size()) + " joueur(s)  ·  ping " +
+              fmt("%.0f", st.rtt_ms) + " ms";
+        dot = quality(st.rtt_ms, 80, 150);
+    }
+    ui.rect(x + pad, top + 52, 10, 10, dot, 5);
+    ui.text(x + pad + 18, top + 47, sub, 15, theme::kText.alpha(0.92f), VISE_TEXT_ALIGN_LEFT,
+            VISE_TEXT_WEIGHT_SEMIBOLD);
+    if (!s.travel.empty())
+        ui.text(x + pw - pad, top + 47, s.travel, 14, theme::kText, VISE_TEXT_ALIGN_RIGHT);
+
+    // Onglets.
+    float y = top + head_h + 10;
+    float tx = x + pad;
+    for (int t = 0; t < kTabCount; ++t) {
+        const bool on = t == tab;
+        const float tw = ui.measure(kTabNames[t], 16, VISE_TEXT_WEIGHT_SEMIBOLD) + 32;
+        ui.rect(tx, y, tw, 32, on ? theme::kPink.alpha(0.22f) : theme::kPanelSoft, 16);
         if (on)
-            d->draw_rect(d->ctx, x - 6, y - 3, box_w + 12, line_h, 0.95f, 0.35f, 0.65f, 0.85f, 4);
-        const float a = rows[i].enabled ? 1.0f : 0.5f;
-        d->draw_text(d->ctx, x, y, vise::view(rows[i].label), scale, 1, 1, 1, a, VISE_TEXT_ALIGN_LEFT);
-        y += line_h;
+            ui.outline(tx, y, tw, 32, theme::kPink, 16, 1.5f);
+        ui.text(tx + tw * 0.5f, y + 7, kTabNames[t], 16, on ? theme::kText : theme::kMuted, VISE_TEXT_ALIGN_CENTER,
+                VISE_TEXT_WEIGHT_SEMIBOLD);
+        tx += tw + 10;
     }
-    y += line_h * 0.5f;
-    d->draw_text(d->ctx, x, y, vise::view("Flèches haut/bas : choisir   Entrée : valider   F2 : fermer"), 1.0f, 0.7f,
-                 0.7f, 0.7f, 1.0f, VISE_TEXT_ALIGN_LEFT);
+    y += tabs_h;
+
+    if (tab == kTabDiag)
+        y = std::max(y + 330.0f, draw_diag_page(ui, s, x + pad, y, pw - 2 * pad));
+
+    // Lignes du menu.
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        const bool on = static_cast<int>(i) == sel;
+        const float rx = x + pad - 8, rw = pw - 2 * pad + 16;
+        if (on) {
+            ui.rect(rx, y, rw, row_h - 6, theme::kPink.alpha(0.18f), 8);
+            ui.rect(rx, y + 6, 4, row_h - 18, theme::kPink, 2);
+        }
+        const Color fg = r.enabled ? theme::kText : theme::kMuted;
+        ui.text(rx + 18, y + 9, r.label, 17, fg, VISE_TEXT_ALIGN_LEFT,
+                on ? VISE_TEXT_WEIGHT_SEMIBOLD : VISE_TEXT_WEIGHT_REGULAR);
+        float right = rx + rw - 14;
+        if (r.toggle >= 0) { // interrupteur
+            const float sw = 46, sh = 24;
+            const Color bg = r.toggle ? theme::kGood : Color{0.3f, 0.32f, 0.38f, 1.0f};
+            ui.rect(right - sw, y + 7, sw, sh, bg, sh * 0.5f);
+            ui.rect(r.toggle ? right - sh + 2 : right - sw + 2, y + 9, sh - 4, sh - 4, theme::kText, (sh - 4) * 0.5f);
+            right -= sw + 12;
+        }
+        if (!r.detail.empty()) {
+            ui.text(right, y + 10, r.detail, 15, theme::kMuted, VISE_TEXT_ALIGN_RIGHT);
+            right -= ui.measure(r.detail, 15) + 12;
+        }
+        if (!r.badge.empty()) {
+            const float bw = ui.measure(r.badge, 12, VISE_TEXT_WEIGHT_SEMIBOLD) + 12;
+            ui.pill(right - bw, y + 9, r.badge, 12, theme::kOrange.alpha(0.25f), theme::kOrange);
+        }
+        y += row_h;
+    }
+
+    // Pied : touches.
+    const float fy = top + ph - foot_h;
+    ui.line(x + pad, fy, x + pw - pad, fy, theme::kLine);
+    ui.text(x + pw * 0.5f, fy + 11, "Gauche/Droite : onglets     Haut/Bas : choisir     Entrée : valider     F2 : fermer", 14,
+            theme::kMuted, VISE_TEXT_ALIGN_CENTER);
 }
 
 // Thread de la fenêtre : pas de native, seulement des drapeaux lus par le tick.
 void menu_key(uint32_t vk)
 {
+    const int tab = std::clamp(g.menu_tab.load(), 0, kTabCount - 1);
     std::vector<MenuRow> rows;
     {
         std::lock_guard lock(g.hud_mutex);
-        rows = menu_rows(g.hud);
+        rows = menu_rows(g.hud, tab);
     }
     const int n = static_cast<int>(rows.size());
     int sel = std::clamp(g.menu_sel.load(), 0, n - 1);
     switch (vk) {
+    case VK_LEFT:
+    case VK_NUMPAD4:
+        g.menu_tab = (tab + kTabCount - 1) % kTabCount;
+        g.menu_sel = 0;
+        break;
+    case VK_RIGHT:
+    case VK_NUMPAD6:
+    case VK_TAB:
+        g.menu_tab = (tab + 1) % kTabCount;
+        g.menu_sel = 0;
+        break;
     case VK_UP:
     case VK_NUMPAD8:
         g.menu_sel = (sel + n - 1) % n;
@@ -424,6 +697,9 @@ void menu_key(uint32_t vk)
         case MenuRow::Kind::HudToggle:
             g.hud_visible = !g.hud_visible.load();
             break;
+        case MenuRow::Kind::TagsToggle:
+            g.tags_visible = !g.tags_visible.load();
+            break;
         case MenuRow::Kind::Connect:
             g.choice = 1; // connexion faite au prochain tick
             g.menu_open = false;
@@ -443,125 +719,119 @@ void menu_key(uint32_t vk)
     }
 }
 
-// Question du lancement, au centre de l'écran.
-void draw_question(const vise_draw_api_v1* d)
+// Question du lancement : fenêtre au centre, deux « boutons ».
+void draw_question(const Ui& ui)
 {
-    const std::string lines[] = {
-        "NonoVI : rejoindre la partie multijoueur ?",
-        "Serveur : " + g.cfg.server + "   pseudo : " + g.cfg.name,
-        "Entrée : OUI, rejoindre      Retour arrière : NON, jouer seul",
-        "(plus tard, F2 permet de rejoindre)",
-    };
-    const float scale = 1.4f;
-    float w = 0, h = 0;
-    d->measure_text(d->ctx, vise::view("Ag"), scale, &w, &h);
-    const float line_h = (h > 0 ? h : 24.0f) + 10.0f;
-    const float box_w = 760.0f;
-    const float x = d->viewport_width * 0.5f;
-    float y = d->viewport_height * 0.40f;
-    d->draw_rect(d->ctx, x - box_w * 0.5f, y - 14, box_w, line_h * 4 + 24, 0.02f, 0.02f, 0.06f, 0.9f, 10);
-    for (size_t i = 0; i < 4; ++i) {
-        const bool title = i == 0;
-        d->draw_text(d->ctx, x, y, vise::view(lines[i]), i == 3 ? 1.0f : scale, title ? 0.55f : 0.9f,
-                     title ? 0.95f : 0.9f, title ? 0.55f : 0.9f, 1.0f, VISE_TEXT_ALIGN_CENTER);
-        y += line_h;
+    const float pw = std::min(640.0f, ui.w() - 40), ph = 250;
+    const float x = (ui.w() - pw) * 0.5f, y = ui.h() * 0.30f;
+    ui.rect(x + 6, y + 8, pw, ph, Color{0, 0, 0, 0.35f}, theme::kRound + 4);
+    ui.rect(x, y, pw, ph, theme::kPanel, theme::kRound + 4);
+    ui.header(x, y, pw, 64);
+    ui.text_shadow(x + pw * 0.5f, y + 16, "Rejoindre la partie ?", 28, theme::kText, VISE_TEXT_ALIGN_CENTER,
+                   VISE_TEXT_WEIGHT_BOLD);
+    ui.text(x + pw * 0.5f, y + 86, "Serveur " + g.cfg.server + "   ·   pseudo " + g.cfg.name, 16, theme::kMuted,
+            VISE_TEXT_ALIGN_CENTER);
+    const float bw = (pw - 72) * 0.5f, by = y + 126, bh = 58;
+    ui.rect(x + 24, by, bw, bh, theme::kPink.alpha(0.9f), 12);
+    ui.text(x + 24 + bw * 0.5f, by + 8, "Entrée", 20, theme::kText, VISE_TEXT_ALIGN_CENTER, VISE_TEXT_WEIGHT_BOLD);
+    ui.text(x + 24 + bw * 0.5f, by + 33, "rejoindre", 15, theme::kText.alpha(0.9f), VISE_TEXT_ALIGN_CENTER);
+    ui.rect(x + 48 + bw, by, bw, bh, theme::kPanelSoft, 12);
+    ui.outline(x + 48 + bw, by, bw, bh, theme::kLine.alpha(3.0f), 12);
+    ui.text(x + 48 + bw * 1.5f, by + 8, "Retour arrière", 20, theme::kText, VISE_TEXT_ALIGN_CENTER,
+            VISE_TEXT_WEIGHT_BOLD);
+    ui.text(x + 48 + bw * 1.5f, by + 33, "jouer seul", 15, theme::kMuted, VISE_TEXT_ALIGN_CENTER);
+    ui.text(x + pw * 0.5f, y + ph - 34, "Plus tard, F2 permet de rejoindre ou de quitter.", 14, theme::kMuted,
+            VISE_TEXT_ALIGN_CENTER);
+}
+
+// Annonces (arrivée, départ, reconnexion, point GPS) : cartes en haut au centre.
+void draw_toasts(const Ui& ui, const std::vector<std::string>& toasts)
+{
+    float y = std::max(20.0f, ui.h() * 0.07f);
+    for (const auto& t : toasts) {
+        const float tw = ui.measure(t, 18, VISE_TEXT_WEIGHT_SEMIBOLD) + 56;
+        const float x = (ui.w() - tw) * 0.5f;
+        ui.rect(x + 3, y + 4, tw, 44, Color{0, 0, 0, 0.3f}, 12);
+        ui.rect(x, y, tw, 44, theme::kPanel, 12);
+        ui.rect(x, y, 6, 44, theme::kPink, 3);
+        ui.rect(x + 20, y + 17, 10, 10, theme::kOrange, 5);
+        ui.text(x + 40, y + 11, t, 18, theme::kText, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
+        y += 54;
     }
 }
 
-// Annonces (arrivée, départ, reconnexion) : en haut au centre, sur fond sombre.
-void draw_toasts(const vise_draw_api_v1* d, const std::vector<std::string>& toasts)
+// Pseudos au-dessus des têtes : plus petits et plus pâles avec la distance.
+void draw_tags(const Ui& ui, const std::vector<nonovi::NameTag>& tags)
 {
-    if (toasts.empty())
-        return;
-    const float scale = 1.3f;
-    float w = 0, h = 0;
-    d->measure_text(d->ctx, vise::view("Ag"), scale, &w, &h);
-    const float line_h = (h > 0 ? h : 22.0f) + 10.0f;
-    float y = std::max(20.0f, d->viewport_height * 0.08f);
-    for (const auto& t : toasts) {
-        float tw = 0, th = 0;
-        d->measure_text(d->ctx, vise::view(t), scale, &tw, &th);
-        if (tw <= 0)
-            tw = 12.0f * static_cast<float>(t.size());
-        const float x = d->viewport_width * 0.5f;
-        d->draw_rect(d->ctx, x - tw * 0.5f - 16, y - 6, tw + 32, line_h, 0.02f, 0.02f, 0.06f, 0.8f, 8);
-        d->draw_text(d->ctx, x, y, vise::view(t), scale, 1.0f, 0.9f, 0.5f, 1.0f, VISE_TEXT_ALIGN_CENTER);
-        y += line_h + 6.0f;
+    for (const auto& t : tags) {
+        const float k = std::clamp(1.0f - t.dist_m / 160.0f, 0.45f, 1.0f);
+        const float size = 15.0f + 7.0f * k;
+        const float x = t.x * ui.w(), y = t.y * ui.h();
+        const std::string label = t.host ? t.name + " (hôte)" : t.name;
+        const float tw = ui.measure(label, size, VISE_TEXT_WEIGHT_BOLD) + size * 1.2f;
+        const float th = size * 1.55f;
+        ui.rect(x - tw * 0.5f, y - th - 4, tw, th, theme::kPanel.alpha(0.75f * k + 0.1f), th * 0.5f);
+        ui.rect(x - tw * 0.5f + th * 0.25f, y - 6, tw - th * 0.5f, 2, theme::kPink.alpha(k), 1);
+        ui.text_shadow(x, y - th - 4 + size * 0.22f, label, size, theme::kText.alpha(0.6f + 0.4f * k),
+                       VISE_TEXT_ALIGN_CENTER, VISE_TEXT_WEIGHT_BOLD);
+        if (t.dist_m >= 15.0f)
+            ui.text_shadow(x, y + 2, fmt("%.0f m", t.dist_m), 13, theme::kMuted.alpha(0.6f + 0.4f * k),
+                           VISE_TEXT_ALIGN_CENTER, VISE_TEXT_WEIGHT_SEMIBOLD);
     }
+}
+
+// Cadre compact en haut à gauche (F7) : l'essentiel d'un coup d'œil.
+void draw_badge(const Ui& ui, const nonovi::HudSnapshot& s)
+{
+    const auto& st = s.status;
+    std::string line;
+    Color dot = theme::kMuted;
+    if (st.refused[0] != 0) {
+        line = std::string("refusé : ") + st.refused;
+        dot = theme::kBad;
+    } else if (g.solo.load()) {
+        line = "tu joues seul  ·  F2 pour rejoindre";
+    } else if (g.asking.load()) {
+        line = "en attente de ton choix";
+    } else if (!st.connected) {
+        line = "connexion...";
+        dot = theme::kWarn;
+    } else {
+        line = fmt("%.0f ms", st.rtt_ms) + "  ·  " + std::to_string(s.players.size()) + " joueur(s)  ·  " +
+               (s.role == 1 ? "hôte" : s.role == 2 ? "monde de l'hôte" : "connecté");
+        if (st.loss_pct >= 2.0f)
+            line += "  ·  pertes " + fmt("%.0f %%", st.loss_pct);
+        dot = quality(std::max(st.rtt_ms, st.loss_pct * 20.0f), 80, 150);
+    }
+    const float tw = ui.measure(line, 15, VISE_TEXT_WEIGHT_SEMIBOLD);
+    const float bw = 96 + tw + 26;
+    ui.rect(14, 14, bw, 36, theme::kPanel.alpha(0.85f), 18);
+    ui.rect(14, 14, 84, 36, theme::kPink.alpha(0.9f), 18);
+    ui.text(56, 22, "NonoVI", 15, theme::kText, VISE_TEXT_ALIGN_CENTER, VISE_TEXT_WEIGHT_BOLD);
+    ui.rect(110, 27, 10, 10, dot, 5);
+    ui.text(128, 23, line, 15, theme::kText, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
 }
 
 void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
 {
     if (!d)
         return;
+    const Ui ui(d);
     const bool menu = g.menu_open.load();
     nonovi::HudSnapshot s;
     {
         std::lock_guard lock(g.hud_mutex);
         s = g.hud;
     }
-    draw_toasts(d, s.toasts); // même diagnostic masqué
+    if (g.tags_visible.load() && !menu)
+        draw_tags(ui, s.tags);
+    if (g.hud_visible.load())
+        draw_badge(ui, s);
+    draw_toasts(ui, s.toasts); // même cadre masqué
     if (g.asking.load() && g.screen_ready.load())
-        draw_question(d);
-    if (!menu && !g.hud_visible.load())
-        return;
+        draw_question(ui);
     if (menu)
-        draw_menu(d, s);
-    if (!g.hud_visible.load())
-        return;
-    const auto& st = s.status;
-    char buf[160];
-    std::vector<std::pair<std::string, int>> lines; // texte, couleur (0 normal, 1 bon, 2 alerte)
-    if (st.refused[0] != 0)
-        lines.emplace_back(std::string("NonoVI : refusé (") + st.refused + ")", 2);
-    else if (g.solo.load())
-        lines.emplace_back("NonoVI : tu joues seul (F2 pour rejoindre la partie)", 0);
-    else if (g.asking.load())
-        lines.emplace_back("NonoVI : en attente de ton choix (rejoindre ou jouer seul)", 0);
-    else if (!st.connected)
-        lines.emplace_back("NonoVI : connexion à " + g.cfg.server + "...", 2);
-    else {
-        std::snprintf(buf, sizeof buf, "NonoVI : joueur n°%d   ping %.0f ms   délai %.0f ms   gigue %.0f ms",
-                      st.client_id, st.rtt_ms, st.delay_ms, st.jitter_ms);
-        lines.emplace_back(buf, 1);
-    }
-    if (s.role == 1) {
-        std::snprintf(buf, sizeof buf, "monde : je suis l'hôte, %d voitures du trafic partagées (%d créations vues)",
-                      s.traffic, s.spawn_events);
-        lines.emplace_back(buf, 0);
-    } else if (s.role == 2) {
-        std::snprintf(buf, sizeof buf, "monde : celui de l'hôte (n°%d), %d voitures de son trafic, %d de mon jeu retirées",
-                      st.host_id, s.traffic, s.removed);
-        lines.emplace_back(buf, 0);
-    }
-    std::snprintf(buf, sizeof buf, "entités : %u à moi%s, %u des autres (%d en jeu, %d en création, %d échouées)",
-                  st.owned, s.driving ? " (au volant)" : "", st.remotes, s.copies_live, s.copies_pending,
-                  s.copies_failed);
-    lines.emplace_back(buf, s.copies_failed > 0 ? 2 : 0);
-    std::snprintf(buf, sizeof buf, "extrapolées %u   figées %u   écart max %.2f m   recalages %u", st.extrapolating,
-                  st.stale, st.max_error_m, st.snaps);
-    lines.emplace_back(buf, (st.stale > 0 || st.snaps > 0) ? 2 : 0);
-    if (st.io_errors > 0 || st.internal_errors > 0) {
-        std::snprintf(buf, sizeof buf, "erreurs réseau %llu   erreurs internes %llu",
-                      static_cast<unsigned long long>(st.io_errors), static_cast<unsigned long long>(st.internal_errors));
-        lines.emplace_back(buf, 2);
-    }
-    for (const auto& r : s.recent)
-        lines.emplace_back(r, 0);
-
-    float w = 0, h = 0;
-    d->measure_text(d->ctx, vise::view("Ag"), 1.0f, &w, &h);
-    const float line_h = (h > 0 ? h : 16.0f) + 3.0f;
-    const float x = 16, y = 16;
-    d->draw_rect(d->ctx, x - 8, y - 6, 620, line_h * static_cast<float>(lines.size()) + 12, 0, 0, 0, 0.55f, 6);
-    for (size_t i = 0; i < lines.size(); ++i) {
-        const float ly = y + line_h * static_cast<float>(i);
-        switch (lines[i].second) {
-        case 1: text(d, x, ly, lines[i].first, 0.55f, 0.95f, 0.55f); break;
-        case 2: text(d, x, ly, lines[i].first, 1.0f, 0.75f, 0.3f); break;
-        default: text(d, x, ly, lines[i].first, 0.9f, 0.9f, 0.9f); break;
-        }
-    }
+        draw_menu(ui, s);
 }
 
 void VISE_CALL on_key(void*, uint32_t vk, int32_t down, uint32_t mods)
@@ -585,6 +855,7 @@ void VISE_CALL on_key(void*, uint32_t vk, int32_t down, uint32_t mods)
     else if (vk == g.cfg.menu_key && !repeat) {
         g.menu_open = !g.menu_open.load();
         g.menu_sel = 0;
+        g.menu_tab = 0;
     } else if (g.menu_open.load())
         menu_key(vk); // la répétition est permise pour défiler
 }
@@ -605,6 +876,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         g.dir = module_dir();
         g.cfg = read_config();
         g.hud_visible = g.cfg.hud;
+        g.tags_visible = g.cfg.nametags;
         if (const auto status = api.register_tick(&on_tick, nullptr, &g.tick_handle); status != VISE_OK) {
             g.host = vise::Host{nullptr};
             return status;

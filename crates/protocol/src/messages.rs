@@ -102,6 +102,9 @@ pub struct VehicleInfo {
     pub weapon: u32,
     /// Joueur : étoiles de recherche par la police chez lui (0 à 6).
     pub wanted: u8,
+    /// Joueur : point GPS posé sur sa carte (x, y, z), `None` : aucun. Les
+    /// autres joueurs posent le même point sur leur carte.
+    pub waypoint: Option<[f32; 3]>,
 }
 
 /// Nombre maximal d'éléments de tenue transmis (une tenue complète en compte ~40).

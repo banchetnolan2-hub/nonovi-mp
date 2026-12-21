@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 /// Sans rien recevoir du serveur pendant ce temps (jeu non en pause), la
 /// session est considérée perdue et le client se reconnecte.
 pub const LINK_LOST_US: u64 = 5_000_000;
+/// Fenêtre de mesure de la perte et de la cadence de réception.
+pub const RECV_WINDOW_US: u64 = 2_000_000;
 /// Un écart plus grand entre deux appels à `tick` veut dire que le jeu était
 /// en pause (chargement, fenêtre en arrière-plan) : ce n'est pas la faute du réseau.
 const PAUSE_US: u64 = 1_000_000;
@@ -179,6 +181,9 @@ pub struct Client {
     early_owner: HashMap<NetId, Option<ClientId>>,
     /// Dernier datagramme reçu du serveur, dernier appel à `tick`.
     last_recv_us: u64,
+    /// Datagrammes reçus récemment (heure locale, séquence du serveur) :
+    /// perte et cadence de réception pour le diagnostic.
+    recv_log: VecDeque<(u64, u32)>,
     last_tick_us: u64,
     /// État discret de chaque entité possédée (conducteur, santé…).
     owned_info: HashMap<u32, VehicleInfo>,
@@ -225,6 +230,7 @@ impl Client {
             tombstone_order: VecDeque::new(),
             early_owner: HashMap::new(),
             last_recv_us: 0,
+            recv_log: VecDeque::new(),
             last_tick_us: 0,
             owned_info: HashMap::new(),
             info_pending: HashSet::new(),
@@ -392,6 +398,29 @@ impl Client {
         }
     }
 
+    /// Perte des datagrammes venus du serveur sur les 2 dernières secondes
+    /// (trous dans leurs numéros de séquence), en %.
+    pub fn download_loss_pct(&self, local_us: u64) -> f32 {
+        let recent = self.recv_log.iter().filter(|(t, _)| local_us.saturating_sub(*t) <= RECV_WINDOW_US);
+        let (mut n, mut lo, mut hi) = (0u64, u32::MAX, 0u32);
+        for &(_, s) in recent {
+            n += 1;
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+        if n < 2 {
+            return 0.0;
+        }
+        let expected = u64::from(hi - lo) + 1;
+        (100.0 * (1.0 - n.min(expected) as f64 / expected as f64)) as f32
+    }
+
+    /// Datagrammes reçus du serveur par seconde (2 dernières secondes).
+    pub fn recv_rate_hz(&self, local_us: u64) -> f32 {
+        let n = self.recv_log.iter().filter(|(t, _)| local_us.saturating_sub(*t) <= RECV_WINDOW_US).count();
+        n as f32 / (RECV_WINDOW_US as f32 / 1e6)
+    }
+
     pub fn render_time(&self, local_us: u64) -> u64 {
         self.clock.server_now(local_us).saturating_sub(self.jitter.delay_us())
     }
@@ -399,6 +428,10 @@ impl Client {
     pub fn handle(&mut self, bytes: &[u8], local_us: u64) {
         let Ok(p) = decode(bytes) else { return };
         self.last_recv_us = local_us;
+        self.recv_log.push_back((local_us, p.seq));
+        while self.recv_log.front().is_some_and(|(t, _)| local_us.saturating_sub(*t) > RECV_WINDOW_US) {
+            self.recv_log.pop_front();
+        }
         self.tx.ack(&p.acks);
         let mut msgs = Vec::new();
         for (id, m) in p.reliable {

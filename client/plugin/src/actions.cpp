@@ -21,9 +21,13 @@
 //     tir       -> une balle sans dégâts et sans tireur, partie juste devant
 //                  la copie dans la direction visée (le bruit et la trace) ;
 //                  les vrais dégâts restent ceux transmis par le message Damage
-//     coup      -> rien : aucune native documentée ne fait donner un coup de
-//                  poing précis (TASK_PUT_PED_DIRECTLY_INTO_MELEE n'est pas
-//                  essayée en jeu d'après la doc VISE). Seulement noté au journal.
+//     coup      -> si la copie est à mains nues et que MON personnage est à
+//                  moins de 2,5 m : TASK_COMBAT_PED contre moi pendant 0,9 s
+//                  (le jeu joue lui-même un coup de poing), avec les coups des
+//                  IA sans dégâts pendant ce temps (social.cpp). Le coup exact
+//                  (crochet, direct...) n'est pas copiable : aucune native
+//                  documentée ne le lit ni ne le joue (TASK_PUT_PED_DIRECTLY_INTO_MELEE
+//                  ignore son argument en 1.0.2.1 d'après la doc VISE).
 //
 //   Passants de l'hôte : seule la chute est annoncée (lue deux fois par
 //   seconde dans host_world.cpp), et rejouée de la même façon.
@@ -45,6 +49,8 @@ constexpr double kShotGap = 0.08;      // s : au plus un tir compté par 0,08 s 
 constexpr double kShotSend = 0.1;      // s : envoi groupé des tirs
 constexpr double kJumpTime = 1.2;      // s : durée laissée au saut rejoué
 constexpr double kClimbTime = 2.5;     // s : durée laissée à l'escalade rejouée
+constexpr double kPunchTime = 0.9;     // s : la copie frappe pendant ce temps
+constexpr float kPunchReach = 2.5f;    // m : au-delà, ce n'est pas moi qu'il frappe
 constexpr double kRagdollRepeat = 3.0; // s : chute redemandée tant qu'il est à terre
 constexpr int32_t kRagdollMinMs = 1000;
 constexpr int32_t kRagdollMaxMs = 4000;
@@ -111,6 +117,37 @@ void Sync::on_action(const nv_event& e)
     }
 }
 
+// Coup de poing du propriétaire : sa copie frappe à mains nues, seulement si
+// je suis assez près pour être celui qu'il vise (sinon on ne sait pas qui).
+void Sync::replay_punch(Copy& c, const std::string& who)
+{
+    if (c.kind != NV_KIND_PLAYER || c.weapon_held != 0 || !my_ped_.valid() || game_.is_dead(my_ped_))
+        return;
+    const Vec3 a = game_.entity(c.handle).coords();
+    const Vec3 b = game_.entity(my_ped_).coords();
+    const float d = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+    if (!(d <= kPunchReach)) {
+        if (!melee_logged_) {
+            log(who + " donne un coup loin de moi : rien à rejouer (noté une seule fois)");
+            melee_logged_ = true;
+        }
+        return;
+    }
+    game_.ai_melee_damage(false); // le vrai coup est déjà compté chez lui
+    melee_guard_ = true;
+    melee_guard_until_s_ = now_s_ + kPunchTime + 0.3;
+    if (game_.punch(c.handle, my_ped_, static_cast<int32_t>(kPunchTime * 1000.0))) {
+        c.act_until_s = std::max(c.act_until_s, now_s_ + kPunchTime);
+        ++punches_replayed_;
+        ++acts_replayed_;
+        if (punches_replayed_ == 1)
+            log("premier coup de poing de " + who + " rejoué sur sa copie");
+    } else if (!melee_logged_) {
+        log("coup de " + who + " : le jeu refuse TASK_COMBAT_PED (noté une seule fois)");
+        melee_logged_ = true;
+    }
+}
+
 void Sync::replay_actions(Copy& c)
 {
     if (c.phase != Phase::Live || !c.handle.valid())
@@ -131,10 +168,8 @@ void Sync::replay_actions(Copy& c)
         c.act_until_s = std::max(c.act_until_s, now_s_ + kClimbTime);
         ++acts_replayed_;
     }
-    if (c.act_new & NV_ACT_MELEE && !melee_logged_) {
-        log(who + " donne un coup : pas de moyen documenté de le rejouer sur sa copie (noté une seule fois)");
-        melee_logged_ = true;
-    }
+    if (c.act_new & NV_ACT_MELEE)
+        replay_punch(c, who);
     if ((c.act_flags & NV_ACT_RAGDOLL) && now_s_ - c.ragdoll_s >= kRagdollRepeat) {
         const bool ok = game_.ragdoll(c.handle, kRagdollMinMs, kRagdollMaxMs);
         c.ragdoll_s = now_s_;

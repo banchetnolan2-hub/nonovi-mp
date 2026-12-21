@@ -572,6 +572,66 @@ public:
         (void)e.set_health(value);
     }
 
+    // ---- point GPS (carte) ---------------------------------------------------------------
+    // MAP::IS_WAYPOINT_ACTIVE + MAP::_GET_WAYPOINT_COORDS, HUD::_SET_NEW_WAYPOINT_AT_COORD
+    // (3 flottants SÉPARÉS, piège noté dans la doc : la classe Map du SDK s'en
+    // charge) et MAP::SET_WAYPOINT_OFF : tous « live, DEEP RE » dans l'index VISE.
+    [[nodiscard]] std::optional<Vec3> my_waypoint() const
+    {
+        const auto w = vise::game::Map(inv_).get_waypoint_coords();
+        if (!w || !finite(*w) || (w->x == 0.0f && w->y == 0.0f))
+            return std::nullopt; // {0,0,0} : pas de point
+        return *w;
+    }
+    bool set_waypoint(Vec3 p) const { return vise::game::Map(inv_).set_new_waypoint_at_coord(p); }
+    bool clear_waypoint() const { return vise::game::Map(inv_).set_waypoint_off(); }
+
+    // ---- pseudo au-dessus de la tête --------------------------------------------------------
+    // HUD::GET_HUD_SCREEN_POSITION_FROM_WORLD_POSITION (doc VISE cam-hud-streaming :
+    // x, y de 0 à 1 ; un point hors de l'écran est ramené entre 0,1 et 0,9, donc
+    // on refuse les bords et ce qui est derrière la caméra).
+    [[nodiscard]] std::optional<std::pair<float, float>> screen_pos(Vec3 world) const
+    {
+        const auto cam = inv_.try_call<Vec3>(vise::natives::CAMERA::GET_FINAL_RENDERED_CAM_COORD);
+        const auto rot = inv_.try_call<Vec3>(vise::natives::CAMERA::GET_FINAL_RENDERED_CAM_ROT, int32_t{2});
+        if (cam && rot && finite(*cam) && finite(*rot)) {
+            // Devant ou derrière : direction de la caméra (radians, ordre 2).
+            const float fx = -std::sin(rot->z) * std::cos(rot->x);
+            const float fy = std::cos(rot->z) * std::cos(rot->x);
+            const float fz = std::sin(rot->x);
+            const float d = (world.x - cam->x) * fx + (world.y - cam->y) * fy + (world.z - cam->z) * fz;
+            if (d < 0.5f)
+                return std::nullopt;
+        }
+        const auto p = vise::game::Hud(inv_).screen_position_from_world(world);
+        if (!p || p->status != 0 || !std::isfinite(p->x) || !std::isfinite(p->y))
+            return std::nullopt;
+        if (p->x <= 0.1005f || p->x >= 0.8995f || p->y <= 0.1005f || p->y >= 0.8995f)
+            return std::nullopt; // ramené au bord : en dehors de l'écran
+        return std::make_pair(p->x, p->y);
+    }
+
+    // ---- coups de poing rejoués ------------------------------------------------------------
+    // TASK::TASK_COMBAT_PED, disposition « live, DEEP RE » (index VISE, ped-flags-anims) :
+    // Ped, cible, i32 combatFlags, i32 threatResponseFlags, i32 durée en ms, i32 p5.
+    // La copie, mains nues, attaque la cible pendant `ms` : le jeu joue lui-même le coup.
+    bool punch(NativeHandle ped, NativeHandle target, int32_t ms) const
+    {
+        return inv_.invoke_void(vise::natives::TASK::TASK_COMBAT_PED, ped, target, int32_t{0}, int32_t{16}, ms,
+                                int32_t{0});
+    }
+    // PED::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER (« appliqué seulement quand l'attaquant
+    // est une IA et que le dégât est un coup ») et son RESET (remet 1.0). Pendant un
+    // coup rejoué, les coups des IA ne font pas de dégâts : le vrai coup est déjà
+    // compté chez celui qui frappe (message Damage), il ne faut pas le compter deux fois.
+    void ai_melee_damage(bool on) const
+    {
+        if (on)
+            (void)inv_.invoke_void(vise::natives::PED::RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER);
+        else
+            (void)inv_.invoke_void(vise::natives::PED::SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER, 0.0f);
+    }
+
     // ---- heure et météo (monde de l'hôte) ------------------------------------------------
     struct WorldNow {
         int32_t hour = 0, minute = 0;

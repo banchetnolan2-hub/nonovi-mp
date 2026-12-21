@@ -1095,3 +1095,35 @@ fn every_state_reaches_the_other_player_whatever_the_server_rhythm() {
     let min = *lens.iter().min().unwrap();
     assert!(min >= 29, "états reçus par seconde : {lens:?}");
 }
+
+/// Point GPS : celui d'Alice arrive chez Bob, puis son retrait aussi ; et la
+/// perte mesurée côté client suit à peu près celle du lien.
+#[test]
+fn waypoint_reaches_the_other_player_and_loss_is_measured() {
+    let mut sim = Sim::new(Link { latency_us: 30_000, jitter_us: 8_000, loss: 0.10 }, 73);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let me = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let drive = |i: usize, c: &mut Client, t: f64| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(me, pos, rot, vel);
+        }
+    };
+    sim.run(1_000_000, &mut { drive });
+    let net = sim.clients[0].1.net_id(me).unwrap();
+    sim.clients[0].1.set_info(me, |i| i.waypoint = Some([120.0, -45.5, 30.0]));
+    sim.run(1_000_000, &mut { drive });
+    assert_eq!(sim.clients[1].1.remotes[&net].info.waypoint, Some([120.0, -45.5, 30.0]));
+    sim.clients[0].1.set_info(me, |i| i.waypoint = None);
+    sim.run(1_000_000, &mut { drive });
+    assert_eq!(sim.clients[1].1.remotes[&net].info.waypoint, None);
+
+    let now = sim.now;
+    let bob = &sim.clients[1].1;
+    let (loss, hz) = (bob.download_loss_pct(now), bob.recv_rate_hz(now));
+    assert!((3.0..=20.0).contains(&loss), "perte mesurée {loss:.1} % pour 10 % sur le lien");
+    assert!(hz > 15.0, "cadence de réception {hz:.1} paquets/s");
+}
