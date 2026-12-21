@@ -69,6 +69,9 @@ constexpr float kRunMps = 5.0f;         // allure 2
 constexpr float kSprintMps = 7.0f;      // allure 3
 constexpr float kPaceUpRate = 12.0f;    // lissage de l'allure (par seconde)
 constexpr float kPaceDownRate = 16.0f;
+constexpr float kPaceGain = 1.0f;       // allure ajoutée par seconde et par part de vitesse manquante
+constexpr float kPaceGainUp = 1.0f;     // au plus +1 (marche rapide vers petit trot) ; VI-MP : 1,0
+constexpr float kPaceGainDown = 0.4f;   // au plus -0,4 ; VI-MP : 0,4
 constexpr float kWalkAhead = 4.5f;      // m : le but est toujours au moins là devant
 constexpr float kTurnResend = 0.22f;    // rad : virage net, nouvelle consigne tout de suite
 constexpr float kTurnResendSmall = 0.10f;
@@ -336,6 +339,7 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
             c.walk_rate = 1.0f;
         }
         c.walk_far_s = -1.0;
+        c.walk_gain = 0.0f;
         c.walk_pace = 0.0f;
         c.walk_heading = -10.0f;
         c.walk_check_s = -1.0;
@@ -356,6 +360,7 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
         if (!walk_disabled_)
             ++ped_snaps_;
         game_.place_ped(c.handle, target, cmd.rot_deg.z);
+        game_.refresh_ped(c.handle); // dessinée tout de suite dans sa nouvelle pose
         halt();
         return;
     }
@@ -368,9 +373,24 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
     // En retard : on demande une allure plus rapide que celle du joueur.
     const float want = speed + std::max(0.0f, d - 1.0f) * kCatchUp;
     // Allure continue (1 marche ~1,4 m/s, 2 course ~5 m/s, 3 sprint ~7 m/s).
-    const float pace = want <= kWalkMps ? 1.0f
+    const float base = want <= kWalkMps ? 1.0f
                      : want <= kRunMps  ? 1.0f + (want - kWalkMps) / (kRunMps - kWalkMps)
                                         : std::min(3.0f, 2.0f + (want - kRunMps) / (kSprintMps - kRunMps));
+    // Correction mesurée (idée de VI-MP, « blend_gain » : en jeu, les jambes
+    // d'une copie couvraient 56 à 73 % du chemin de son joueur) : on compare la
+    // vitesse réelle de la copie à celle du joueur, et l'allure monte tant que
+    // la copie est plus lente, baisse si elle est plus rapide.
+    if (dt > 0.0 && c.walk_blend != 0.0f && speed > kIdleSpeed) {
+        const float own = dist(here, c.walk_prev_pos) / static_cast<float>(dt);
+        if (own < 12.0f) { // au-delà : un recalage, pas une vitesse
+            c.walk_gain += kPaceGain * (speed - own) / speed * static_cast<float>(dt);
+            c.walk_gain = std::clamp(c.walk_gain, -kPaceGainDown, kPaceGainUp);
+        }
+    } else if (speed <= kIdleSpeed) {
+        c.walk_gain = 0.0f;
+    }
+    c.walk_prev_pos = here;
+    const float pace = std::clamp(base + c.walk_gain, 0.5f, 3.0f);
     // Lissage : plus vif pour ralentir que pour accélérer (comme 4PlayersCoop).
     if (c.walk_blend == 0.0f || dt <= 0.0) {
         c.walk_pace = pace;

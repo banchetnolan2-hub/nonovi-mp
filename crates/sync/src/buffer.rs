@@ -9,6 +9,8 @@ use crate::math::lerp_angle_deg;
 pub const MAX_EXTRAPOLATION_US: u64 = 250_000;
 /// Durée d'historique conservée.
 const KEEP_US: u64 = 1_000_000;
+/// Virage le plus serré pris en compte (rad/s) : au-delà, c'est du bruit (choc, tête-à-queue).
+const MAX_TURN_RATE: f32 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -59,6 +61,30 @@ impl SnapshotBuffer {
         while self.states.len() > 2 && self.states.front().is_some_and(|x| newest - x.time_us > KEEP_US) {
             self.states.pop_front();
         }
+    }
+
+    /// Vitesse de virage (rad/s, sens trigonométrique autour de z) tirée du
+    /// changement de direction de la vitesse entre les deux derniers états.
+    /// 0 à l'arrêt ou sans assez d'états.
+    pub fn turn_rate(&self) -> f32 {
+        let n = self.states.len();
+        if n < 2 {
+            return 0.0;
+        }
+        let (a, b) = (&self.states[n - 2], &self.states[n - 1]);
+        let dt = (b.time_us - a.time_us) as f32 / 1e6;
+        let (sa, sb) = (a.vel[0].hypot(a.vel[1]), b.vel[0].hypot(b.vel[1]));
+        if dt <= 0.0 || dt > 0.5 || sa < 2.0 || sb < 2.0 {
+            return 0.0;
+        }
+        let mut d = b.vel[1].atan2(b.vel[0]) - a.vel[1].atan2(a.vel[0]);
+        while d > std::f32::consts::PI {
+            d -= 2.0 * std::f32::consts::PI;
+        }
+        while d < -std::f32::consts::PI {
+            d += 2.0 * std::f32::consts::PI;
+        }
+        (d / dt).clamp(-MAX_TURN_RATE, MAX_TURN_RATE)
     }
 
     pub fn latest(&self) -> Option<&EntityState> {
@@ -122,6 +148,19 @@ mod tests {
 
     fn st(t_ms: u64, x: f32, vx: f32) -> EntityState {
         EntityState { net_id: 1, time_us: t_ms * 1000, pos: [x, 0.0, 0.0], rot: [0.0; 3], vel: [vx, 0.0, 0.0] }
+    }
+
+    #[test]
+    fn turn_rate_follows_the_bend() {
+        let mut b = SnapshotBuffer::default();
+        // 10 m/s, la direction tourne de 0,05 rad en 50 ms : 1 rad/s.
+        let v = |a: f32| [10.0 * a.cos(), 10.0 * a.sin(), 0.0];
+        b.push(EntityState { net_id: 1, time_us: 0, pos: [0.0; 3], rot: [0.0; 3], vel: v(0.0) });
+        b.push(EntityState { net_id: 1, time_us: 50_000, pos: [0.5, 0.0, 0.0], rot: [0.0; 3], vel: v(0.05) });
+        assert!((b.turn_rate() - 1.0).abs() < 1e-3);
+        // À l'arrêt : pas de virage.
+        b.push(EntityState { net_id: 1, time_us: 100_000, pos: [0.5, 0.0, 0.0], rot: [0.0; 3], vel: [0.0; 3] });
+        assert_eq!(b.turn_rate(), 0.0);
     }
 
     #[test]

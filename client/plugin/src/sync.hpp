@@ -139,6 +139,8 @@ private:
         double walk_tick_s = -1.0;    // dernière image de marche (lissage)
         double walk_far_s = -1.0;     // depuis quand la copie est loin derrière (-1 : non)
         float walk_rate = 1.0f;       // vitesse de l'animation demandée
+        float walk_gain = 0.0f;       // correction d'allure mesurée (copie trop lente : > 0)
+        Vec3 walk_prev_pos{};         // position à l'image précédente (vitesse réelle)
         // Conduite d'une copie de voiture (play.cpp, drive_copy).
         float steer = 0.0f;           // angle des roues appliqué (rad)
         float steer_prev_yaw = 0.0f;  // cap à l'image précédente (rad)

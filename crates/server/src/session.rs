@@ -46,6 +46,8 @@ impl Default for Config {
 pub type Outgoing = (SocketAddr, Vec<u8>);
 
 const FAR_DIVIDER: u64 = 6;
+/// États d'une entité relayés au plus par tick (les plus récents).
+const MAX_FRESH_STATES: usize = 4;
 const RELIABLE_PER_PACKET: usize = 16;
 const EVENT_LOG: usize = 200;
 /// Une session muette depuis plus longtemps est remplacée par une nouvelle
@@ -66,7 +68,8 @@ pub(crate) struct Client {
     pub unreliable_out: Vec<Message>,
     /// Pings reçus : (heure client, heure serveur de réception).
     pub pending_pongs: Vec<(u64, u64)>,
-    pub states_out: BTreeMap<NetId, EntityState>,
+    /// États à envoyer à ce joueur au prochain tick (plusieurs par entité possibles).
+    pub states_out: Vec<EntityState>,
     pub stats: diagnostics::ClientStats,
     pub report: Option<ClientReport>,
 }
@@ -80,8 +83,13 @@ pub(crate) struct Entity {
     pub last_state_recv_us: u64,
     pub states_received: u64,
     pub info: VehicleInfo,
-    /// Nouvel état reçu depuis la dernière diffusion.
-    pub dirty: bool,
+    /// États reçus depuis la dernière diffusion, du plus ancien au plus récent
+    /// (au plus [`MAX_FRESH_STATES`]). Avant, seul le dernier était relayé : le
+    /// joueur envoie au rythme de ses images, décalé du tick du serveur, et deux
+    /// états arrivés dans le même tick en perdaient un (trous dans la
+    /// trajectoire chez les autres, donc des à-coups). Constat de VI-MP
+    /// (docs/SYNC-V2.md, « one pose in five was lost on a perfect network »).
+    pub fresh: Vec<EntityState>,
     /// Depuis quand l'entité n'a plus de propriétaire.
     pub orphaned_since_us: Option<u64>,
 }
@@ -257,7 +265,7 @@ impl Server {
             seq_out: 0,
             unreliable_out: Vec::new(),
             pending_pongs: Vec::new(),
-            states_out: BTreeMap::new(),
+            states_out: Vec::new(),
             stats: Default::default(),
             report: None,
         };
@@ -358,7 +366,7 @@ impl Server {
                         last_state_recv_us: 0,
                         states_received: 0,
                         info,
-                        dirty: false,
+                        fresh: Vec::new(),
                         orphaned_since_us: None,
                     },
                 );
@@ -395,7 +403,10 @@ impl Server {
                 e.last_state = Some(s);
                 e.last_state_recv_us = now_us;
                 e.states_received += 1;
-                e.dirty = true;
+                if e.fresh.len() >= MAX_FRESH_STATES {
+                    e.fresh.remove(0);
+                }
+                e.fresh.push(s);
                 if let Some(c) = self.clients.get_mut(&from) {
                     c.stats.states_in += 1;
                 }
@@ -420,6 +431,7 @@ impl Server {
                 e.orphaned_since_us = None;
                 // Le nouvel historique part de zéro : l'ancien propriétaire avait sa propre horloge.
                 e.last_state = None;
+                e.fresh.clear();
                 self.broadcast_reliable(Message::OwnerChanged { net_id, owner: Some(me) }, None);
                 self.log(now_us, format!("véhicule {net_id} : propriétaire {previous:?} -> #{me}"));
             }
@@ -523,6 +535,7 @@ impl Server {
                         Some(h) => {
                             e.owner = Some(h);
                             e.last_state = None;
+                            e.fresh.clear();
                             migrated.push((net_id, h));
                         }
                         None => despawned.push(net_id),
@@ -604,20 +617,22 @@ impl Server {
             self.clients.values().filter_map(|c| self.player_pos(c.id).map(|p| (c.id, p))).collect();
         for c in self.clients.values_mut() {
             let me = positions.get(&c.id);
-            for (&net_id, e) in &self.entities {
+            for e in self.entities.values() {
                 let Some(s) = e.last_state else { continue };
                 if e.owner == Some(c.id) {
                     continue;
                 }
                 let near = me.is_none_or(|p| (0..3).map(|i| (p[i] - s.pos[i]).powi(2)).sum::<f32>() <= near2);
-                // On n'envoie que les états nouveaux, sauf un rappel lointain périodique.
-                if (near && e.dirty) || far_tick {
-                    c.states_out.insert(net_id, s);
+                // Proche : tous les états nouveaux ; lointain : le dernier, de temps en temps.
+                if near && !e.fresh.is_empty() {
+                    c.states_out.extend_from_slice(&e.fresh);
+                } else if far_tick {
+                    c.states_out.push(s);
                 }
             }
         }
         for e in self.entities.values_mut() {
-            e.dirty = false;
+            e.fresh.clear();
         }
 
         // 4. Assemblage des datagrammes.
@@ -631,7 +646,7 @@ impl Server {
                 server_recv_us,
                 server_send_us: now_us,
             }));
-            let states: Vec<EntityState> = std::mem::take(&mut c.states_out).into_values().collect();
+            let states: Vec<EntityState> = std::mem::take(&mut c.states_out);
             let seq = &mut c.seq_out;
             let (datagrams, failed) = encode_split(
                 Outbox { reliable, acks, unreliable, states },

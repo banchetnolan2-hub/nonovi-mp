@@ -252,6 +252,15 @@ public:
         (void)e.set_heading_rad(yaw_deg * kDegToRad);
     }
 
+    // Après un recalage : IA et animation mises à jour dans la même image, la
+    // copie n'est pas dessinée une image dans son ancienne pose (VI-MP #315).
+    // PED::FORCE_PED_AI_AND_ANIMATION_UPDATE « h,b,b-> » (doc VISE re-shards
+    // sweep-ped-entity-player, « corroborated »).
+    void refresh_ped(NativeHandle ped) const
+    {
+        (void)inv_.invoke_void(vise::natives::PED::FORCE_PED_AI_AND_ANIMATION_UPDATE, ped, false, false);
+    }
+
     void freeze(NativeHandle h, bool frozen) const { (void)entity(h).freeze_entity_position(frozen); }
 
     // ---- marche des personnages copiés ------------------------------------------------

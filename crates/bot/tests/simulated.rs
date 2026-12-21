@@ -36,6 +36,8 @@ struct Sim {
     queue: BinaryHeap<Reverse<InFlight>>,
     order: u64,
     next_server_tick: u64,
+    /// Période du tick serveur (30 Hz par défaut).
+    server_tick_us: u64,
     /// Client dont les envois n'arrivent plus au serveur (jeu figé, réseau coupé).
     mute: Option<usize>,
     reconnects: u32,
@@ -52,6 +54,7 @@ impl Sim {
             queue: BinaryHeap::new(),
             order: 0,
             next_server_tick: 0,
+            server_tick_us: 1_000_000 / 30,
             mute: None,
             reconnects: 0,
         }
@@ -92,7 +95,7 @@ impl Sim {
             }
             // Tick serveur à 30 Hz.
             if self.now >= self.next_server_tick {
-                self.next_server_tick += 1_000_000 / 30;
+                self.next_server_tick += self.server_tick_us;
                 for (dst, b) in self.server.tick(self.now) {
                     self.send(server, dst, b);
                 }
@@ -232,6 +235,8 @@ fn vehicle_copy_is_shown_where_the_car_is_now() {
     eprintln!("écart à l'instant présent : sans avance {late:.2} m, avec {now:.2} m");
     assert!(late > 2.5, "sans avance la copie est en retard ({late:.2} m)");
     assert!(now < 1.5 && now < late / 2.0, "avec avance la copie est au présent ({now:.2} m)");
+    // Avance le long du virage (pas en ligne droite) : 1,14 m avant, 0,06 m après.
+    assert!(now < 0.4, "en virage, la copie suit la courbe ({now:.2} m)");
 }
 
 #[test]
@@ -1053,4 +1058,40 @@ fn passenger_takes_the_wheel_when_the_host_driver_leaves() {
     sim.run(1_000_000, &mut drive_bob);
     let bob = &sim.clients[0].1;
     assert!(bob.owned.values().any(|n| *n == Some(car_net)), "Bob possède la voiture");
+}
+
+/// Le serveur ne tourne pas au rythme du joueur (ici 25 Hz contre 30 envois/s,
+/// en vrai : images du jeu irrégulières, horloges différentes). Avant, seul le
+/// dernier état de chaque tick était relayé et un état sur six était perdu en
+/// route, même sur un réseau parfait (constat de VI-MP, docs/SYNC-V2.md).
+#[test]
+fn every_state_reaches_the_other_player_whatever_the_server_rhythm() {
+    let link = Link { latency_us: 20_000, jitter_us: 0, loss: 0.0 };
+    let mut sim = Sim::new(link, 7);
+    sim.server_tick_us = 40_000;
+    let a = sim.add("alice", "");
+    let b = sim.add("bob", "");
+    let mut veh = None;
+    sim.run(3_000_000, &mut |i, c, _| {
+        if i == a && veh.is_none() && c.is_connected() {
+            veh = Some(c.spawn(EntityKind::Vehicle, 0xdead_beef));
+        }
+    });
+    let r = veh.expect("alice connectée");
+    let mut drive = |i: usize, c: &mut Client, t: f64| {
+        if i == a {
+            let (p, rot, v) = circle(0).at(t);
+            c.set_owned_state(r, p, rot, v);
+        }
+    };
+    sim.run(3_000_000, &mut drive);
+    let net = sim.clients[a].1.net_id(r).expect("véhicule créé");
+    let mut lens = Vec::new();
+    for _ in 0..40 {
+        sim.run(250_000, &mut drive);
+        lens.push(sim.clients[b].1.remotes.get(&net).expect("bob voit le véhicule").buffer.len());
+    }
+    // Fenêtre de 1 s gardée par le tampon : ~31 états si rien ne se perd.
+    let min = *lens.iter().min().unwrap();
+    assert!(min >= 29, "états reçus par seconde : {lens:?}");
 }
