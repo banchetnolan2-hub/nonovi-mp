@@ -107,6 +107,10 @@ void Sync::on_vehicle_spawn_event(std::string_view j)
 
 void Sync::leave()
 {
+    if (melee_guard_) { // coups des IA de nouveau normaux
+        game_.ai_melee_damage(true);
+        melee_guard_ = false;
+    }
     for (auto& [id, c] : copies_)
         drop(c);
     copies_.clear();

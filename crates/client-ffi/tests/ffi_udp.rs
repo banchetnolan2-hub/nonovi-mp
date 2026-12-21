@@ -73,6 +73,8 @@ fn status(c: *mut NvClient) -> NvStatus {
         io_errors: 0,
         internal_errors: 0,
         refused: [0; 64],
+        loss_pct: 0.0,
+        recv_hz: 0.0,
     };
     unsafe { nv_get_status(c, &mut s) };
     s

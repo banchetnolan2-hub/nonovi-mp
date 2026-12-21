@@ -84,6 +84,8 @@ typedef struct nv_remote_info {
     float body_health;      /* véhicule : carrosserie, 0 à 1 (1 : neuf) ; dead = épave */
     float engine_health;    /* véhicule : moteur, 0 à 1 */
     int32_t wanted;         /* joueur : étoiles de recherche (0 à 6) */
+    int32_t has_waypoint;   /* joueur : 1 s'il a un point GPS sur sa carte */
+    nv_vec3 waypoint;       /* et sa position */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -109,6 +111,8 @@ typedef struct nv_status {
     uint64_t io_errors;
     uint64_t internal_errors;
     char refused[64]; /* raison du refus, vide sinon */
+    float loss_pct;   /* perte des paquets venus du serveur (2 dernières s), % */
+    float recv_hz;    /* paquets reçus du serveur par seconde */
 } nv_status;
 
 /* Crée le client et envoie la demande de connexion. server = "ip:port".
@@ -144,6 +148,8 @@ void nv_set_passenger(nv_client *c, uint32_t local_ref, uint32_t vehicle, int32_
 void nv_set_weapon(nv_client *c, uint32_t local_ref, uint32_t weapon);
 /* Mon personnage : étoiles de recherche (0 à 6), envoyées si elles changent. */
 void nv_set_wanted(nv_client *c, uint32_t local_ref, int32_t stars);
+/* Mon personnage : point GPS de ma carte (has = 0 : aucun). Envoyé seulement s'il change. */
+void nv_set_waypoint(nv_client *c, uint32_t local_ref, int32_t has, nv_vec3 pos);
 /* Véhicule possédé : carrosserie et moteur (0 à 1), wrecked = 1 s'il est détruit. */
 void nv_set_vehicle_health(nv_client *c, uint32_t local_ref, float body, float engine, int32_t wrecked);
 /* Gestes de mon personnage local_ref : combinaison de NV_ACT_*, tirs depuis

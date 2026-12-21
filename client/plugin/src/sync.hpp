@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string_view>
 #include <string>
@@ -36,6 +37,14 @@ struct PlayerEntry {
     bool host = false;
     bool located = false; // position connue (on peut aller vers lui)
     float dist_m = 0;     // distance depuis moi
+};
+
+// Pseudo d'un autre joueur à dessiner au-dessus de sa tête (x, y : 0 à 1).
+struct NameTag {
+    std::string name;
+    float x = 0, y = 0;
+    float dist_m = 0;
+    bool host = false;
 };
 
 // Ce que l'affichage de diagnostic montre, copié à chaque tick.
@@ -57,6 +66,13 @@ struct HudSnapshot {
     // Annonces à l'écran (arrivée, départ, reconnexion), affichées même
     // quand le diagnostic est masqué.
     std::vector<std::string> toasts;
+    // Pseudos au-dessus des têtes, et compteurs de la page diagnostic (F2).
+    std::vector<NameTag> tags;
+    int acts_replayed = 0;
+    int punches_replayed = 0;
+    int shots_replayed = 0;
+    int ped_snaps = 0;
+    bool waypoint_shared = false; // j'ai un point GPS, annoncé aux autres
 };
 
 class Sync {
@@ -86,6 +102,8 @@ public:
     void set_replay_shots(bool on) { replay_shots_ = on; }
     void set_puppet_driving(bool on) { puppet_driving_ = on; }
     void set_return_after_death(bool on) { return_after_death_ = on; }
+    void set_share_waypoint(bool on) { share_waypoint_ = on; }
+    void set_nametags(bool on) { nametags_ = on; }
 
 private:
     // Étapes de création d'une copie (aucune n'attend : chaque tick avance d'un pas).
@@ -228,6 +246,12 @@ private:
     void update_copy_vehicle_damage(Copy& c, const nv_remote_info& r);
     void on_action(const nv_event& e);
     void replay_actions(Copy& c);
+    void replay_punch(Copy& c, const std::string& who);
+
+    // Point GPS, pseudos, garde des coups rejoués (social.cpp).
+    void update_social();
+    void update_waypoint();
+    void update_nametags();
 
     // Voyage vers un autre joueur (travel.cpp).
     void update_travel();
@@ -346,6 +370,17 @@ private:
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;
     int ped_snaps_ = 0; // recalages des personnages copiés depuis le dernier état (play.cpp)
+    // Point GPS, pseudos, coups (social.cpp, actions.cpp).
+    double waypoint_read_s_ = -100.0;
+    std::optional<Vec3> waypoint_sent_;                    // mon point annoncé
+    std::map<int32_t, std::optional<Vec3>> waypoint_seen_; // id joueur -> son point
+    std::vector<NameTag> tags_;
+    bool share_waypoint_ = true; // nonovi.ini « share_waypoint = 0 » : point GPS non partagé
+    bool nametags_ = true;       // pseudos calculés (réglage du menu F2)
+    bool melee_guard_ = false;        // coups des IA sans dégâts pendant un coup rejoué
+    double melee_guard_until_s_ = 0;
+    int punches_replayed_ = 0;        // depuis le lancement (journal, diagnostic)
+    int acts_total_ = 0, shots_total_ = 0;
 };
 
 } // namespace nonovi

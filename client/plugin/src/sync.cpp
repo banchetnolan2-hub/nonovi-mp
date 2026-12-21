@@ -101,6 +101,7 @@ void Sync::tick(double dt_s)
     update_copies(dt_s);
     const auto t3 = clock::now();
     update_play();
+    update_social();
     update_travel();
     const auto t4 = clock::now();
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -132,6 +133,8 @@ void Sync::log_status()
                   static_cast<unsigned long long>(st.internal_errors));
     log(line);
     ped_snaps_ = 0;
+    acts_total_ += acts_replayed_;
+    shots_total_ += shots_replayed_;
     acts_replayed_ = 0;
     shots_replayed_ = 0;
     traffic_swaps_ = 0;
@@ -743,6 +746,11 @@ HudSnapshot Sync::snapshot() const
     s.players = players_;
     s.travel = travel_text_;
     s.land_on_host = land_on_host_;
+    s.tags = tags_;
+    s.acts_replayed = acts_total_ + acts_replayed_;
+    s.punches_replayed = punches_replayed_;
+    s.shots_replayed = shots_total_ + shots_replayed_;
+    s.waypoint_shared = waypoint_sent_.has_value();
     for (const auto& [t, until] : toasts_)
         if (now_s_ < until)
             s.toasts.push_back(t);

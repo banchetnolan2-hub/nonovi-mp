@@ -97,6 +97,9 @@ pub struct NvRemoteInfo {
     pub engine_health: f32,
     /// Joueur : étoiles de recherche (0 à 6).
     pub wanted: i32,
+    /// Joueur : 1 s'il a un point GPS sur sa carte, à `waypoint`.
+    pub has_waypoint: i32,
+    pub waypoint: NvVec3,
 }
 
 #[repr(C)]
@@ -126,6 +129,10 @@ pub struct NvStatus {
     pub io_errors: u64,
     pub internal_errors: u64,
     pub refused: [u8; 64],
+    /// Perte des paquets venus du serveur (2 dernières secondes), en %.
+    pub loss_pct: f32,
+    /// Paquets reçus du serveur par seconde.
+    pub recv_hz: f32,
 }
 
 /// Copie `s` dans `dst` en UTF-8 tronqué proprement, terminé par 0.
@@ -366,6 +373,19 @@ pub unsafe extern "C" fn nv_set_wanted(c: *mut NvClient, local_ref: u32, stars: 
     })
 }
 
+/// Mon personnage : point GPS de ma carte (`has` = 0 : aucun). Envoyé
+/// seulement s'il change.
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_waypoint(c: *mut NvClient, local_ref: u32, has: i32, pos: NvVec3) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            let wp = (has != 0 && pos.x.is_finite() && pos.y.is_finite() && pos.z.is_finite())
+                .then_some([pos.x, pos.y, pos.z]);
+            c.udp.client.set_info(local_ref, |i| i.waypoint = wp);
+        }
+    })
+}
+
 /// Personnage possédé : vêtements portés (`n` éléments de collection de
 /// tenue, au plus `MAX_OUTFIT_ITEMS` gardés). Envoyé seulement s'ils changent.
 #[no_mangle]
@@ -512,6 +532,8 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             body_health: if r.info.version == 0 { 1.0 } else { r.info.body_health.clamp(0.0, 1.0) },
             engine_health: if r.info.version == 0 { 1.0 } else { r.info.engine_health.clamp(0.0, 1.0) },
             wanted: i32::from(r.info.wanted),
+            has_waypoint: i32::from(r.info.waypoint.is_some()),
+            waypoint: r.info.waypoint.map_or(NvVec3::default(), |[x, y, z]| NvVec3 { x, y, z }),
         };
         1
     })
@@ -590,6 +612,8 @@ pub unsafe extern "C" fn nv_get_status(c: *mut NvClient, out: *mut NvStatus) {
             io_errors: c.udp.io_errors,
             internal_errors: INTERNAL_ERRORS.load(Ordering::Relaxed),
             refused,
+            loss_pct: cl.download_loss_pct(c.udp.now_us()),
+            recv_hz: cl.recv_rate_hz(c.udp.now_us()),
         };
     })
 }
