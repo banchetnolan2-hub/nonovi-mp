@@ -63,6 +63,33 @@ constexpr float kReaim = 1.0f;          // m : le but a bougé assez pour une no
 constexpr double kWalkResend = 1.0;     // nouvelle consigne au moins toutes les 1 s
 constexpr double kWalkCheck = 1.5;      // contrôle : la consigne fait-elle avancer ?
 constexpr int kWalkMaxFailures = 3;
+// Allure continue et cap (idées du mod 4PlayersCoop, valeurs à nous).
+constexpr float kWalkMps = 1.4f;        // allure 1 (essai en jeu, PR 15)
+constexpr float kRunMps = 5.0f;         // allure 2
+constexpr float kSprintMps = 7.0f;      // allure 3
+constexpr float kPaceUpRate = 12.0f;    // lissage de l'allure (par seconde)
+constexpr float kPaceDownRate = 16.0f;
+constexpr float kWalkAhead = 4.5f;      // m : le but est toujours au moins là devant
+constexpr float kTurnResend = 0.22f;    // rad : virage net, nouvelle consigne tout de suite
+constexpr float kTurnResendSmall = 0.10f;
+constexpr double kTurnResendMin = 0.35; // s : petit virage, nouvelle consigne après ce délai
+
+// Conduite des copies de voitures.
+constexpr float kPi = 3.14159265358979f;
+constexpr float kWheelBase = 2.7f;      // m, empattement d'une voiture moyenne
+constexpr float kMaxSteer = 0.6f;       // rad, braquage maximum
+constexpr float kSteerRate = 2.5f;      // rad/s, vitesse de rotation du volant
+constexpr float kDriveStopSpeed = 0.5f; // m/s : en dessous, consigne « freiner »
+constexpr int32_t kActionBrake = 27;    // TASK_VEHICLE_TEMP_ACTION : freine jusqu'à l'arrêt (VISE)
+constexpr int32_t kActionHoldWheel = 40;// garde le volant sans pédales (4PlayersCoop)
+constexpr int32_t kDriveTaskMs = 1500;
+constexpr double kDriveRefresh = 1.0;   // s : relancée avant la fin des 1,5 s
+
+float angle_between(float a, float b)
+{
+    float d = std::fmod(std::fabs(a - b), 2.0f * kPi);
+    return d > kPi ? 2.0f * kPi - d : d;
+}
 
 float flat_speed(const nv_vec3& v) { return std::sqrt(v.x * v.x + v.y * v.y); }
 Vec3 vec(const nv_vec3& p) { return {p.x, p.y, p.z}; }
@@ -279,10 +306,31 @@ void Sync::update_ped_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, co
 }
 
 // Marche d'une copie de personnage vers la position reçue.
+//
+// Méthode inspirée du mod 4PlayersCoop (réécrite ici, pas copiée) : la consigne
+// vise un point à quelques mètres DEVANT la copie, dans la direction à suivre,
+// pour qu'elle ne l'atteigne jamais et ne ralentisse pas avant chaque nouvelle
+// consigne. Allure et cap sont réglés à chaque image, en douceur ; la consigne
+// n'est relancée que si la direction tourne vraiment ou au bout de 1 s.
+// Avant : allure en 3 paliers (marche, course, sprint), chaque changement de
+// palier relançait la consigne, et la copie visait un point qu'elle atteignait
+// souvent avant la relance (arrêt, puis redémarrage) : mouvements saccadés.
 void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
 {
     const float d = dist(here, target);
     const float speed = flat_speed(cmd.vel);
+    const double dt = c.walk_tick_s < 0.0 ? 0.0 : std::min(0.25, now_s_ - c.walk_tick_s);
+    c.walk_tick_s = now_s_;
+    const auto halt = [&] {
+        if (c.walk_blend != 0.0f) {
+            game_.set_move_pace(c.handle, 0.0f);
+            game_.stop_tasks(c.handle);
+            c.walk_blend = 0.0f;
+        }
+        c.walk_pace = 0.0f;
+        c.walk_heading = -10.0f;
+        c.walk_check_s = -1.0;
+    };
     // Un geste rejoué (saut, escalade, chute) est en cours : une consigne de
     // marche l'interromprait. On ne recale que si la copie est trop loin.
     if (now_s_ < c.act_until_s && d <= kWalkSnap)
@@ -291,36 +339,60 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
         if (!walk_disabled_)
             ++ped_snaps_;
         game_.place_ped(c.handle, target, cmd.rot_deg.z);
-        if (c.walk_blend != 0.0f) {
-            game_.stop_tasks(c.handle);
-            c.walk_blend = 0.0f;
-        }
-        c.walk_check_s = -1.0;
+        halt();
         return;
     }
     const bool stopped = speed < kIdleSpeed;
     if (stopped && d <= kIdleClose) {
-        if (c.walk_blend != 0.0f) {
-            game_.stop_tasks(c.handle);
-            c.walk_blend = 0.0f;
-        }
+        halt();
         game_.entity(c.handle).set_heading_rad(cmd.rot_deg.z * kDegToRad);
-        c.walk_check_s = -1.0;
         return;
     }
     // En retard : on demande une allure plus rapide que celle du joueur.
     const float want = speed + std::max(0.0f, d - 1.0f) * kCatchUp;
-    const float blend = want < 2.5f ? 1.0f : want < 5.5f ? 2.0f : 3.0f;
-    // Joueur en mouvement : on vise devant lui, pour suivre sans s'arrêter à
-    // chaque point ; arrêté : on rejoint sa place à pied au lieu de téléporter.
+    // Allure continue (1 marche ~1,4 m/s, 2 course ~5 m/s, 3 sprint ~7 m/s).
+    const float pace = want <= kWalkMps ? 1.0f
+                     : want <= kRunMps  ? 1.0f + (want - kWalkMps) / (kRunMps - kWalkMps)
+                                        : std::min(3.0f, 2.0f + (want - kRunMps) / (kSprintMps - kRunMps));
+    // Lissage : plus vif pour ralentir que pour accélérer (comme 4PlayersCoop).
+    if (c.walk_blend == 0.0f || dt <= 0.0) {
+        c.walk_pace = pace;
+    } else {
+        const float rate = pace > c.walk_pace ? kPaceUpRate : kPaceDownRate;
+        c.walk_pace += (pace - c.walk_pace) * (1.0f - std::exp(-rate * static_cast<float>(dt)));
+    }
+    // Joueur en mouvement : on vise devant lui ; arrêté : on rejoint sa place.
     const Vec3 aim = stopped ? target
                              : Vec3{target.x + cmd.vel.x * kLead, target.y + cmd.vel.y * kLead, target.z};
-    if (blend != c.walk_blend || dist(aim, c.walk_aim) > kReaim || now_s_ - c.walk_sent_s >= kWalkResend) {
-        game_.go_to(c.handle, aim, blend, 2000);
-        c.walk_blend = blend;
+    float dx = aim.x - here.x, dy = aim.y - here.y;
+    const float len = std::hypot(dx, dy);
+    if (len < 0.05f) {
+        halt();
+        return;
+    }
+    dx /= len;
+    dy /= len;
+    const float heading = std::atan2(-dx, dy); // cap 0 = vers +y (doc VISE)
+    // Joueur arrêté : on vise sa place exacte (pas au-delà) ; sinon un point
+    // à au moins kWalkAhead mètres, dans la bonne direction.
+    const float reach = stopped ? len : std::max(len, kWalkAhead);
+    const Vec3 dest{here.x + dx * reach, here.y + dy * reach, aim.z};
+
+    const double since = now_s_ - c.walk_sent_s;
+    const float turn = c.walk_heading < -6.0f ? 10.0f : angle_between(heading, c.walk_heading);
+    const bool resend = c.walk_blend == 0.0f || turn > kTurnResend ||
+                        (since >= kTurnResendMin && turn > kTurnResendSmall) ||
+                        (stopped && dist(aim, c.walk_aim) > kReaim) || since >= kWalkResend;
+    if (resend) {
+        game_.go_to(c.handle, dest, c.walk_pace, 2000);
+        c.walk_blend = std::max(c.walk_pace, 0.1f);
         c.walk_sent_s = now_s_;
         c.walk_aim = aim;
+        c.walk_heading = heading;
     }
+    // À chaque image : allure et cap voulus, sans relancer la consigne.
+    game_.set_desired_heading(c.handle, heading);
+    game_.set_move_pace(c.handle, c.walk_pace);
 
     // Contrôle : si la consigne ne fait pas avancer la copie, la marche par
     // consigne est coupée pour la partie (retour au placement direct).
@@ -337,6 +409,59 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
         }
         c.walk_check_s = -1.0;
     }
+}
+
+// Conduite d'une copie de voiture. Sa position et sa vitesse restent réglées
+// par sync.cpp à chaque image ; ici, deux détails de conduite :
+//  - le conducteur (marionnette du trafic ou copie d'un joueur, jamais un
+//    conducteur IA du jeu) garde une consigne : la doc VISE note qu'un
+//    conducteur sans consigne freine de plus en plus fort, ce qui freinait la
+//    copie entre deux réglages de vitesse (hypothèse pour une part des sauts) ;
+//  - les roues avant tournent comme chez le propriétaire, déduites de la
+//    vitesse de rotation de la voiture (angle = atan(empattement × rotation / vitesse)).
+void Sync::drive_copy(Copy& c, const nv_command& cmd)
+{
+    if (!puppet_driving_)
+        return;
+    const float yaw = cmd.rot_deg.z * kDegToRad;
+    const float speed = flat_speed(cmd.vel);
+    const double dt = c.steer_prev_s < 0.0 ? 0.0 : now_s_ - c.steer_prev_s;
+    float target = 0.0f;
+    if (dt > 0.0 && dt < 0.5 && speed > 1.0f) {
+        float dyaw = yaw - c.steer_prev_yaw;
+        while (dyaw > kPi) dyaw -= 2.0f * kPi;
+        while (dyaw < -kPi) dyaw += 2.0f * kPi;
+        const float rate = dyaw / static_cast<float>(dt);
+        // Marche arrière : la voiture tourne dans l'autre sens pour le même volant.
+        const float fwd_x = -std::sin(yaw), fwd_y = std::cos(yaw);
+        const float sign = (cmd.vel.x * fwd_x + cmd.vel.y * fwd_y) < 0.0f ? -1.0f : 1.0f;
+        target = std::clamp(std::atan(kWheelBase * rate / speed) * sign, -kMaxSteer, kMaxSteer);
+    }
+    c.steer_prev_yaw = yaw;
+    c.steer_prev_s = now_s_;
+    // Volant limité en vitesse de rotation (pas d'à-coups d'une image à l'autre).
+    const float step = kSteerRate * static_cast<float>(std::min(dt, 0.1));
+    c.steer += std::clamp(target - c.steer, -step, step);
+
+    // Conducteur : seulement une copie à nous (marionnette ou joueur copié).
+    const NativeHandle driver = game_.ped_in_seat(c.handle, -1);
+    if (!driver.valid() || (driver != c.driver && !is_copy_ped(driver)))
+        return;
+    const int32_t action = speed < kDriveStopSpeed ? kActionBrake : kActionHoldWheel;
+    if (action != c.drive_action || now_s_ - c.drive_sent_s >= kDriveRefresh) {
+        game_.keep_driving(driver, c.handle, action, kDriveTaskMs);
+        c.drive_action = action;
+        c.drive_sent_s = now_s_;
+    }
+    game_.set_steer(c.handle, c.steer); // après la consigne (elle recentre le volant)
+}
+
+bool Sync::is_copy_ped(NativeHandle h) const
+{
+    for (const auto& [_, pc] : copies_)
+        if (!is_vehicle_kind(pc.kind) && pc.handle == h)
+            return true;
+    return false;
 }
 
 // ---- 1. chocs : propriété du trafic selon la proximité -----------------------------------

@@ -601,6 +601,7 @@ void Sync::update_copies(double)
             game_.place(c.handle, v(cmd.pos), v(cmd.rot_deg), v(cmd.vel));
         else
             game_.steer(c.handle, v(cmd.rot_deg), v(cmd.vel));
+        drive_copy(c, cmd); // volant et consigne du conducteur (play.cpp)
     }
 }
 
