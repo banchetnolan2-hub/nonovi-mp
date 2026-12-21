@@ -122,15 +122,18 @@ void Sync::log_status()
     status_logged_s_ = now_s_;
     nv_status st{};
     nv_get_status(client_, &st);
-    char line[260];
+    char line[360];
     std::snprintf(line, sizeof line,
                   "état : %s, ping %.0f ms, délai %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, "
-                  "recalages %u, personnages téléportés %d, erreurs réseau %llu, internes %llu",
+                  "recalages %u, personnages téléportés %d, gestes rejoués %d, tirs montrés %d, erreurs réseau %llu, "
+                  "internes %llu",
                   st.connected ? "connecté" : "non connecté", st.rtt_ms, st.delay_ms, st.owned, st.remotes,
-                  copies_.size(), st.stale, st.snaps, ped_snaps_, static_cast<unsigned long long>(st.io_errors),
+                  copies_.size(), st.stale, st.snaps, ped_snaps_, acts_replayed_, shots_replayed_, static_cast<unsigned long long>(st.io_errors),
                   static_cast<unsigned long long>(st.internal_errors));
     log(line);
     ped_snaps_ = 0;
+    acts_replayed_ = 0;
+    shots_replayed_ = 0;
 }
 
 // ---- événements du serveur ---------------------------------------------------
@@ -249,6 +252,9 @@ void Sync::handle_events()
             break;
         case NV_EV_WORLD:
             on_world(e);
+            break;
+        case NV_EV_ACTION:
+            on_action(e);
             break;
         default:
             break;

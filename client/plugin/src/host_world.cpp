@@ -159,11 +159,17 @@ void Sync::share_peds(Vec3 me)
 {
     int peds = static_cast<int>(
         std::count_if(owned_.begin(), owned_.end(), [](auto& o) { return o.second.kind == NV_KIND_AMBIENT_PED; }));
-    // Mort chez moi : annoncé, la copie tombe aussi.
-    for (const auto& [ref, o] : owned_)
+    // Mort chez moi : annoncé, la copie tombe aussi. À terre (renversé,
+    // bousculé) : annoncé aussi, la copie tombe chez les autres (actions.cpp).
+    for (auto& [ref, o] : owned_)
         if (o.kind == NV_KIND_AMBIENT_PED) {
             const bool dead = game_.is_dead(o.handle);
             nv_set_health(client_, ref, dead ? 0.0f : 1.0f, dead ? 1 : 0); // envoyé s'il change
+            const uint32_t acts = !dead && game_.is_ragdoll(o.handle) ? uint32_t{NV_ACT_RAGDOLL} : 0u;
+            if (acts != o.act_sent) {
+                nv_send_action(client_, ref, acts, 0, 0.0f, 0.0f);
+                o.act_sent = acts;
+            }
         }
     int fresh = 0;
     for (const NativeHandle p : game_.nearby_peds(my_ped_)) {

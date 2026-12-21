@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nonovi_client::udp::UdpClient;
 use nonovi_client::Event;
-use nonovi_protocol::{EntityKind, WorldInfo, MAX_OUTFIT_ITEMS};
+use nonovi_protocol::{EntityKind, PedAction, WorldInfo, MAX_OUTFIT_ITEMS, MAX_SHOTS_PER_ACTION};
 use nonovi_sync::{Command, Mode};
 
 static INTERNAL_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -193,6 +193,12 @@ impl NvClient {
                     ev.values[0] = amount;
                     ev
                 }
+                Event::Action { net_id, action } => {
+                    let packed = u32::from(action.flags) | (u32::from(action.shots) << 8);
+                    let mut ev = NvEvent::new(15, net_id, packed, -1, "");
+                    ev.values = [action.aim_pitch, action.aim_yaw, 0.0, 0.0];
+                    ev
+                }
                 Event::World(w) => {
                     let mut ev = NvEvent::new(13, w.weather_prev, w.weather_next, -1, "");
                     ev.values = [f32::from(w.hour), f32::from(w.minute), w.weather_blend, 0.0];
@@ -363,6 +369,30 @@ pub unsafe extern "C" fn nv_set_weapon(c: *mut NvClient, local_ref: u32, weapon:
     guard((), || {
         if let Some(c) = unsafe { client(c) } {
             c.udp.client.set_info(local_ref, |i| i.weapon = weapon);
+        }
+    })
+}
+
+/// Gestes du personnage possédé `local_ref` (voir `NV_ACT_*` dans l'en-tête).
+#[no_mangle]
+pub unsafe extern "C" fn nv_send_action(
+    c: *mut NvClient,
+    local_ref: u32,
+    flags: u32,
+    shots: u32,
+    aim_pitch_deg: f32,
+    aim_yaw_deg: f32,
+) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let action = PedAction {
+                flags: (flags & u32::from(PedAction::ALL)) as u8,
+                shots: shots.min(u32::from(MAX_SHOTS_PER_ACTION)) as u8,
+                aim_pitch: finite(aim_pitch_deg),
+                aim_yaw: finite(aim_yaw_deg),
+            };
+            c.udp.client.send_action(local_ref, action);
         }
     })
 }

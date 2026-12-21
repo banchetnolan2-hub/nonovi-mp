@@ -228,7 +228,41 @@ pub enum Message {
     /// Dans les deux sens. Hôte -> serveur : son heure et sa météo ; serveur ->
     /// les autres : à appliquer chez eux (fiable).
     World(WorldInfo),
+
+    // ---- ajouts du protocole 7 ---------------------------------------------
+    /// Dans les deux sens. Propriétaire -> serveur : ce que fait son
+    /// personnage `net_id` (saut, escalade, chute, tirs) ; serveur -> les
+    /// autres : à rejouer sur leur copie (fiable).
+    Action {
+        net_id: NetId,
+        action: PedAction,
+    },
 }
+
+/// Gestes d'un personnage, lus chez son propriétaire avec les natives du jeu
+/// (`IS_PED_JUMPING`, `IS_PED_CLIMBING`...). Envoyés quand ils changent ou à
+/// chaque série de tirs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub struct PedAction {
+    /// Combinaison de `PedAction::JUMP`, `CLIMB`, `RAGDOLL`, `MELEE`.
+    pub flags: u8,
+    /// Tirs depuis le dernier envoi (au plus `MAX_SHOTS_PER_ACTION`).
+    pub shots: u8,
+    /// Direction visée (degrés) : inclinaison et cap de la caméra du tireur.
+    pub aim_pitch: f32,
+    pub aim_yaw: f32,
+}
+
+impl PedAction {
+    pub const JUMP: u8 = 1;
+    pub const CLIMB: u8 = 2;
+    pub const RAGDOLL: u8 = 4;
+    pub const MELEE: u8 = 8;
+    pub const ALL: u8 = 15;
+}
+
+/// Tirs rejoués au plus par message `Action`.
+pub const MAX_SHOTS_PER_ACTION: u8 = 4;
 
 /// Heure et météo du monde de l'hôte.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]

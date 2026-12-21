@@ -91,6 +91,11 @@ pub enum Event {
     },
     /// Heure et météo de l'hôte, à appliquer chez nous.
     World(WorldInfo),
+    /// Gestes du personnage distant `net_id`, à rejouer sur sa copie.
+    Action {
+        net_id: NetId,
+        action: PedAction,
+    },
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -276,6 +281,20 @@ impl Client {
         if amount.is_finite() && amount > 0.0 {
             self.tx.push(Message::Damage { net_id, amount, from: None });
         }
+    }
+
+    /// Gestes de notre personnage `local_ref` (saut, escalade, chute, tirs),
+    /// rejoués sur sa copie chez les autres.
+    pub fn send_action(&mut self, local_ref: u32, action: PedAction) {
+        if let Some(net_id) = self.net_id(local_ref) {
+            self.tx.push(Message::Action { net_id, action });
+        }
+    }
+
+    /// Envoie un message tel quel (fiable), sans contrôle : réservé aux tests
+    /// et aux outils, pour vérifier ce que le serveur refuse.
+    pub fn send_raw(&mut self, msg: Message) {
+        self.tx.push(msg);
     }
 
     /// Hôte : son heure et sa météo, relayées aux autres joueurs.
@@ -482,6 +501,9 @@ impl Client {
                 }
             }
             Message::World(w) => self.events.push(Event::World(w)),
+            Message::Action { net_id, action } if self.remotes.contains_key(&net_id) => {
+                self.events.push(Event::Action { net_id, action });
+            }
             _ => {}
         }
     }
