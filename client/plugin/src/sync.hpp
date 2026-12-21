@@ -84,6 +84,7 @@ public:
     void go_to_player(int32_t player_id);
     void set_land_on_host(bool on) { land_on_host_ = on; }
     void set_replay_shots(bool on) { replay_shots_ = on; }
+    void set_puppet_driving(bool on) { puppet_driving_ = on; }
     void set_return_after_death(bool on) { return_after_death_ = on; }
 
 private:
@@ -133,6 +134,17 @@ private:
         int outfit_tries = 0;      // échecs pour la tenue voulue
         // Marche : dernière consigne envoyée (play.cpp).
         Vec3 walk_aim{};
+        float walk_pace = 0.0f;       // allure lissée, réglée à chaque image
+        float walk_heading = -10.0f;  // cap de la dernière consigne (rad ; < -6 : aucune)
+        double walk_tick_s = -1.0;    // dernière image de marche (lissage)
+        double walk_far_s = -1.0;     // depuis quand la copie est loin derrière (-1 : non)
+        float walk_rate = 1.0f;       // vitesse de l'animation demandée
+        // Conduite d'une copie de voiture (play.cpp, drive_copy).
+        float steer = 0.0f;           // angle des roues appliqué (rad)
+        float steer_prev_yaw = 0.0f;  // cap à l'image précédente (rad)
+        double steer_prev_s = -1.0;
+        int32_t drive_action = 0;     // dernière consigne du conducteur (0 : aucune)
+        double drive_sent_s = -100.0;
         double seat_try_s = -100.0; // dernier essai pour l'asseoir dans un véhicule
         // Arme en main (weapons.cpp).
         uint32_t weapon_held = 0;
@@ -183,6 +195,8 @@ private:
 
     // Partie jouable à deux (play.cpp).
     void update_play();
+    void drive_copy(Copy& c, const nv_command& cmd);
+    [[nodiscard]] bool is_copy_ped(NativeHandle h) const;
     void update_world_sync();
     void update_my_health();
     void update_proximity_ownership();
@@ -284,6 +298,7 @@ private:
     std::map<int32_t, float> player_yaw_;      // id joueur -> cap reçu (degrés)
     int32_t host_id_ = -1;
     bool land_on_host_ = true;
+    bool puppet_driving_ = true;   // nonovi.ini « puppet_driving = 0 » : pas de volant ni de consigne
     bool replay_shots_ = true;     // nonovi.ini « replay_shots = 0 » : tirs non montrés
     // Mes gestes (actions.cpp).
     uint32_t act_sent_ = 0;        // derniers gestes envoyés

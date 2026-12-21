@@ -181,6 +181,13 @@ public:
         (void)inv_.invoke_void(vise::natives::PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS, h, true);
         const vise::game::Ped ped(inv_, h);
         (void)ped.set_can_ragdoll(false);
+        // Idée reprise du mod 4PlayersCoop (lock_clone_ai), réécrite ici : la
+        // copie garde la consigne qu'on lui donne et ne joue pas d'animation
+        // d'ambiance (fumer, téléphoner...) par-dessus. Les deux natives sont
+        // « h,b-> » dans la doc VISE (re-deep/outfits-and-peds-tasks : SET_PED_KEEP_TASK
+        // « work as expected » ; re-shards/sweep-ped-entity-player).
+        (void)inv_.invoke_void(vise::natives::PED::SET_PED_KEEP_TASK, h, true);
+        (void)inv_.invoke_void(vise::natives::PED::SET_PED_CAN_PLAY_AMBIENT_ANIMS, h, false);
     }
 
     void remove(NativeHandle& h) const
@@ -269,6 +276,46 @@ public:
                                c[5], c[6], c[7], c[8], c[9]);
     }
     void stop_tasks(NativeHandle ped) const { (void)vise::game::Task(inv_).clear_ped_tasks(ped); }
+
+    // Allure et cap voulus, réglés à chaque image pendant une consigne de marche :
+    // la copie change de vitesse et tourne en douceur sans relancer la consigne
+    // (méthode du mod 4PlayersCoop, natives présentes dans le SDK VISE) :
+    // TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO « (entity, float) » (NativeDB de la
+    // même version du jeu, « corroborated ») et PED::SET_PED_DESIRED_HEADING
+    // « h,f32-> », cap en radians comme les autres natives de cap en 1.0.2.1.
+    void set_move_pace(NativeHandle ped, float blend) const
+    {
+        (void)inv_.invoke_void(vise::natives::TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO, ped, blend);
+    }
+    // Vitesse de l'animation de marche (PED::SET_PED_MOVE_RATE_OVERRIDE « h,f32-> »,
+    // doc VISE natives-verified). Le jeu ignore toute valeur au-delà de 1,15
+    // (relevé par VI-MP, client/follow.h) : on reste entre 1,0 et 1,15.
+    void set_move_rate(NativeHandle ped, float rate) const
+    {
+        (void)inv_.invoke_void(vise::natives::PED::SET_PED_MOVE_RATE_OVERRIDE, ped, std::clamp(rate, 0.8f, 1.15f));
+    }
+    void set_desired_heading(NativeHandle ped, float heading_rad) const
+    {
+        (void)inv_.invoke_void(vise::natives::PED::SET_PED_DESIRED_HEADING, ped, heading_rad);
+    }
+
+    // ---- conducteurs des copies de voitures ---------------------------------------------
+    // Doc VISE (re-deep/vehicles-driving-traffic §6) : « un conducteur assis SANS
+    // consigne freine de plus en plus fort » ; il faut toujours lui en laisser
+    // une. TASK::TASK_VEHICLE_TEMP_ACTION « h,h,i32,i32-> » (ped, voiture, action,
+    // durée ms). Action 27 : freine jusqu'à l'arrêt (vérifié par VISE). Action 40 :
+    // garde le volant sans toucher aux pédales (relevé par le mod 4PlayersCoop
+    // sur la même version du jeu). La vitesse de la copie reste réglée par nous.
+    void keep_driving(NativeHandle ped, NativeHandle veh, int32_t action, int32_t ms) const
+    {
+        (void)inv_.invoke_void(vise::natives::TASK::TASK_VEHICLE_TEMP_ACTION, ped, veh, action, ms);
+    }
+    // Angle des roues avant en radians (VEHICLE::SET_VEHICLE_STEER_BIAS « h,f32-> »,
+    // écrit directement dans la direction du véhicule ; négatif = à droite).
+    void set_steer(NativeHandle veh, float rad) const
+    {
+        (void)inv_.invoke_void(vise::natives::VEHICLE::SET_VEHICLE_STEER_BIAS, veh, rad);
+    }
 
     // ---- vêtements ---------------------------------------------------------------------
     // Recette de la doc VISE (luau-cookbook « Dressing a Ped From an Outfit

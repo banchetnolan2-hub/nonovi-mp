@@ -49,6 +49,7 @@ struct Config {
     std::string password;
     bool hud = true;
     bool land_on_host = true;   // invité : placé à côté de l'hôte en arrivant
+    bool puppet_driving = true; // volant tourné et consigne pour les conducteurs des copies
     bool replay_shots = true;   // tirs des autres montrés sur leur copie
     bool return_after_death = true; // après la mort : ramené près des autres
     bool ask_on_start = true;   // au lancement : demander avant de rejoindre la partie
@@ -170,6 +171,8 @@ Config read_config()
             cfg.ask_on_start = value != "0";
         else if (key == "replay_shots")
             cfg.replay_shots = value != "0";
+        else if (key == "puppet_driving")
+            cfg.puppet_driving = value != "0";
         else if (key == "return_after_death")
             cfg.return_after_death = value != "0";
         else if (key == "menu_key") {
@@ -198,6 +201,7 @@ void connect()
     g.sync = std::make_unique<nonovi::Sync>(*g.game, g.client, log_line);
     g.sync->set_land_on_host(g.cfg.land_on_host);
     g.sync->set_replay_shots(g.cfg.replay_shots);
+    g.sync->set_puppet_driving(g.cfg.puppet_driving);
     g.sync->set_return_after_death(g.cfg.return_after_death);
 }
 
