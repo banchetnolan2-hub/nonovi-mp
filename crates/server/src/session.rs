@@ -62,6 +62,48 @@ impl Default for Config {
 pub type Outgoing = (SocketAddr, Vec<u8>);
 
 const FAR_DIVIDER: u64 = 6;
+/// Un audit de désynchronisation par joueur au plus est écrit dans la
+/// console à cet intervalle (le reste est sur la page de diagnostic).
+const AUDIT_LOG_EVERY_US: u64 = 10_000_000;
+
+/// Résumé d'un audit sur une ligne, pour la console du serveur.
+pub(crate) fn audit_line(a: &SyncAudit) -> String {
+    let p = &a.spawn;
+    let mode = match p.mode {
+        SpawnProbe::MODE_OBSERVE => "observe",
+        SpawnProbe::MODE_BLOCK_PEDS => "bloque passants",
+        SpawnProbe::MODE_BLOCK_ALL => "bloque tout",
+        _ => "absent",
+    };
+    format!(
+        "jeu {}v/{}p dont privés {}v/{}p ; copies {}/{} manquantes ; créations refusées {} ; \
+         écart véh {:.1}/{:.1} m, pers {:.1}/{:.1} m (moy/p95) ; recalages {} ; \
+         filtre {mode} crochets {}{} vus {}p/{}v bloqués {}p/{}v fil script {}p/{}v proches {}p ({} bloqués) copies bloquées {}",
+        a.game_vehicles,
+        a.game_peds,
+        a.private_vehicles,
+        a.private_peds,
+        a.copies_missing,
+        a.copies_expected,
+        a.create_failed,
+        a.vehicle_error_mean_m,
+        a.vehicle_error_p95_m,
+        a.ped_error_mean_m,
+        a.ped_error_p95_m,
+        a.snaps,
+        if p.hooks & SpawnProbe::HOOK_PED != 0 { "P" } else { "-" },
+        if p.hooks & SpawnProbe::HOOK_VEHICLE != 0 { "V" } else { "-" },
+        p.ped_seen,
+        p.vehicle_seen,
+        p.ped_blocked,
+        p.vehicle_blocked,
+        p.script_thread_peds,
+        p.script_thread_vehicles,
+        p.game_peds_near,
+        p.game_peds_near_blocked,
+        p.copies_blocked,
+    )
+}
 /// États d'une entité relayés au plus par tick (les plus récents).
 const MAX_FRESH_STATES: usize = 4;
 const RELIABLE_PER_PACKET: usize = 16;
@@ -88,6 +130,10 @@ pub(crate) struct Client {
     pub states_out: Vec<EntityState>,
     pub stats: diagnostics::ClientStats,
     pub report: Option<ClientReport>,
+    /// Dernier audit de désynchronisation reçu et son heure d'arrivée.
+    pub audit: Option<(SyncAudit, u64)>,
+    /// Dernier audit écrit dans le journal de la console.
+    pub audit_logged_us: u64,
 }
 
 pub(crate) struct Entity {
@@ -217,7 +263,10 @@ impl Server {
 
         let client = self.clients.get_mut(&from).expect("session ouverte ci-dessus");
         client.last_heard_us = now_us;
-        client.stats.on_packet(packet.seq, bytes.len());
+        if packet.seq != 0 {
+            // La séquence 0 porte un audit seul (hors comptage de la perte).
+            client.stats.on_packet(packet.seq, bytes.len());
+        }
         client.tx.ack(&packet.acks);
         let mut messages = Vec::new();
         for (id, msg) in packet.reliable {
@@ -284,6 +333,8 @@ impl Server {
             states_out: Vec::new(),
             stats: Default::default(),
             report: None,
+            audit: None,
+            audit_logged_us: 0,
         };
         c.tx.push(Message::Welcome { client_id: id, server_time_us: now_us, send_rate_hz: self.cfg.send_rate_hz });
         // État du monde pour le nouveau venu.
@@ -334,6 +385,15 @@ impl Server {
             Message::ClientReport(r) => {
                 if let Some(c) = self.clients.get_mut(&from) {
                     c.report = Some(r);
+                }
+            }
+            Message::SyncAudit(a) => {
+                if let Some(c) = self.clients.get_mut(&from) {
+                    if now_us.saturating_sub(c.audit_logged_us) >= AUDIT_LOG_EVERY_US {
+                        c.audit_logged_us = now_us;
+                        tracing::info!("audit #{} {} : {}", c.id, c.name, audit_line(&a));
+                    }
+                    c.audit = Some((a, now_us));
                 }
             }
             Message::SpawnRequest { local_ref, kind, model } => {

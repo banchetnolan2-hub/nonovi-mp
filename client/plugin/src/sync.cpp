@@ -90,6 +90,7 @@ void Sync::tick(double dt_s)
     log_status();
     if (!game_.ready())
         return;
+    update_audit();
     // Durée de chaque étape : si mon traitement fige le jeu, le journal le dira.
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
@@ -433,6 +434,8 @@ NativeHandle Sync::vehicle_handle(uint32_t net_id) const
 
 void Sync::set_phase(Copy& c, Phase p) const
 {
+    if (p == Phase::Failed && c.phase != Phase::Failed)
+        note_copy_failed(c.model); // audit : copie qui ne verra pas le jour
     c.phase = p;
     c.since_s = now_s_;
     c.fresh = true;
@@ -685,7 +688,7 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
     case Phase::Create: {
         const Vec3 pos{target.x, target.y, target.z + (vehicle ? kVehicleSpawnLift : 0.0f)};
         const float heading = yaw_deg * kDegToRad;
-        const auto r = vehicle ? game_.create_vehicle(c.model, pos, heading) : game_.create_ped(c.model, pos, heading);
+        const auto r = vehicle ? game_.create_vehicle(c.model, pos, heading) : create_ped_gated(c.model, pos, heading);
         if (r == CreateResult::Accepted) {
             c.spawn_pos = pos;
             set_phase(c, Phase::Find);
@@ -762,6 +765,7 @@ HudSnapshot Sync::snapshot() const
 {
     HudSnapshot s;
     nv_get_status(client_, &s.status);
+    s.has_audit = nv_last_audit(client_, &s.audit) != 0;
     for (const auto& [_, c] : copies_) {
         if (c.phase == Phase::Live)
             ++s.copies_live;

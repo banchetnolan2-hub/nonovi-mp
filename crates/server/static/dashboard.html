@@ -41,6 +41,19 @@
     </tr></thead><tbody></tbody></table>
   </section>
   <section>
+    <h2>Désynchronisation (vue par le jeu de chaque joueur, fenêtre de 2 s)</h2>
+    <table id="audit"><thead><tr>
+      <th>Joueur</th><th>Âge (s)</th><th>Véhicules du jeu</th><th>dont privés</th><th>Personnages du jeu</th><th>dont privés</th>
+      <th>Copies attendues</th><th>manquantes</th><th>Créations refusées</th><th>Modèles refusés</th>
+      <th>Écart véh. moy/p95 (m)</th><th>Écart pers. moy/p95 (m)</th><th>Recalages</th>
+    </tr></thead><tbody></tbody></table>
+    <h2>Filtre de création VISE (test des passants)</h2>
+    <table id="probe"><thead><tr>
+      <th>Joueur</th><th>Mode</th><th>Crochets du jeu</th><th>Passants vus</th><th>bloqués</th><th>Véhicules vus</th><th>bloqués</th>
+      <th>Vus sur le fil du script (p/v)</th><th>Passants créés &lt;150 m</th><th>dont bloqués</th><th>Véhicules créés &lt;150 m</th><th>Copies bloquées</th>
+    </tr></thead><tbody></tbody></table>
+  </section>
+  <section>
     <h2>Entités</h2>
     <table id="ents"><thead><tr>
       <th>Id réseau</th><th>Type</th><th>Modèle</th><th>Propriétaire</th><th>Conducteur</th><th>Âge dernier état (ms)</th>
@@ -58,7 +71,9 @@ const T = {
   rtt_ms: [100, 200], jitter_ms: [20, 50], loss_pct: [2, 10], last_heard_ms: [500, 3000],
   extrapolating: [1, 3], stale: [1, 1], max_error_m: [2, 8], snaps: [1, 5], reliable_pending: [10, 50],
   ownership_violations: [1, 10], rejected: [1, 10], last_state_age_ms: [200, 1000],
+  private: [1, 5], copies_missing: [1, 3], create_failed: [1, 3], err_p95: [1, 4], copies_blocked: [1, 1],
 };
+const MODES = ['absent', 'observe', 'bloque passants', 'bloque tout'];
 let prev = null, prevTime = 0;
 const fmt = (v, d = 0) => v === null || v === undefined ? '–' : Number(v).toFixed(d);
 function cell(tr, value, key, digits = 0, left = false) {
@@ -88,6 +103,30 @@ function render(d) {
     cell(tr, c.max_error_m, 'max_error_m', 2); cell(tr, c.snaps, 'snaps'); cell(tr, c.reliable_pending, 'reliable_pending');
     cell(tr, c.ownership_violations, 'ownership_violations'); cell(tr, c.rejected, 'rejected');
     cb.appendChild(tr);
+  }
+  const ab = document.querySelector('#audit tbody'); ab.replaceChildren();
+  const pb = document.querySelector('#probe tbody'); pb.replaceChildren();
+  for (const c of d.clients) {
+    const a = c.audit, who = `${c.name} (#${c.id})`;
+    const tr = document.createElement('tr');
+    cell(tr, who, null, 0, true);
+    if (!a) { cell(tr, 'pas d\'audit (plugin ancien ou en chargement)', null, 0, true); ab.appendChild(tr); continue; }
+    cell(tr, c.audit_age_ms / 1000, null, 1);
+    cell(tr, a.game_vehicles); cell(tr, a.private_vehicles, 'private'); cell(tr, a.game_peds); cell(tr, a.private_peds, 'private');
+    cell(tr, a.copies_expected); cell(tr, a.copies_missing, 'copies_missing'); cell(tr, a.create_failed, 'create_failed');
+    cell(tr, c.audit_failed_models.join(' ') || '–', null, 0, true);
+    cell(tr, `${fmt(a.vehicle_error_mean_m, 1)} / ${fmt(a.vehicle_error_p95_m, 1)}`, null, 0, true);
+    cell(tr, `${fmt(a.ped_error_mean_m, 1)} / ${fmt(a.ped_error_p95_m, 1)}`, null, 0, true);
+    cell(tr, a.snaps, 'snaps');
+    ab.appendChild(tr);
+    const p = a.spawn, tp = document.createElement('tr');
+    cell(tp, who, null, 0, true); cell(tp, MODES[p.mode] || '?', null, 0, true);
+    cell(tp, `${p.hooks & 1 ? 'passants' : '–'} ${p.hooks & 2 ? 'véhicules' : '–'}`, null, 0, true);
+    cell(tp, p.ped_seen); cell(tp, p.ped_blocked); cell(tp, p.vehicle_seen); cell(tp, p.vehicle_blocked);
+    cell(tp, `${p.script_thread_peds} / ${p.script_thread_vehicles}`, null, 0, true);
+    cell(tp, p.game_peds_near); cell(tp, p.game_peds_near_blocked); cell(tp, p.game_vehicles_near);
+    cell(tp, p.copies_blocked, 'copies_blocked');
+    pb.appendChild(tp);
   }
   const eb = document.querySelector('#ents tbody'); eb.replaceChildren();
   for (const e of d.entity_list) {

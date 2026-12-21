@@ -618,7 +618,7 @@ void Sync::update_drivers()
         case Copy::Driver::Create: {
             const Vec3 car = game_.entity(c.handle).coords();
             c.driver_spawn = {car.x, car.y, car.z + 2.0f};
-            const auto r = game_.create_ped(c.driver_model, c.driver_spawn, 0.0f);
+            const auto r = create_ped_gated(c.driver_model, c.driver_spawn, 0.0f);
             if (r == CreateResult::Accepted) {
                 c.dphase = Copy::Driver::Find;
                 c.driver_since_s = now_s_;

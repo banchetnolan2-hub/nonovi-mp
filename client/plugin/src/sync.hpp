@@ -73,6 +73,8 @@ struct HudSnapshot {
     int shots_replayed = 0;
     int ped_snaps = 0;
     bool waypoint_shared = false; // j'ai un point GPS, annoncé aux autres
+    bool has_audit = false;       // audit de désynchronisation (audit.cpp)
+    nv_audit audit{};
 };
 
 class Sync {
@@ -93,6 +95,11 @@ public:
     // Événement « vise:vehicle_spawn » de VISE (thread du tick) : un véhicule
     // vient d'être créé par le jeu. Chez l'hôte, c'est ainsi qu'on découvre le trafic.
     void on_vehicle_spawn_event(std::string_view payload_json);
+    // Audit et test du filtre de création VISE (audit.cpp).
+    using Emitter = std::function<void(std::string_view name, std::string_view json)>;
+    void set_emitter(Emitter e) { emit_ = std::move(e); }
+    void on_spawn_probe(std::string_view payload_json);   // « nonovi:pnj_stats »
+    void on_spawn_event_audit(std::string_view payload_json, bool vehicle); // « vise:*_spawn »
     [[nodiscard]] HudSnapshot snapshot() const;
 
     // Menu F2 (appelés depuis le tick) : aller à côté d'un joueur, et choix
@@ -282,6 +289,11 @@ private:
     [[nodiscard]] NativeHandle vehicle_handle(uint32_t net_id) const;
 
     void handle_events();
+    void update_audit();
+    [[nodiscard]] bool probe_active() const;
+    [[nodiscard]] bool probe_blocks_peds() const;
+    CreateResult create_ped_gated(uint64_t model, Vec3 pos, float heading_rad);
+    void note_copy_failed(uint64_t model) const;
     void log_status();
     void update_mine(double dt_s);
     void update_copies(double dt_s);
@@ -296,6 +308,15 @@ private:
     Game& game_;
     nv_client* client_;
     Logger logger_;
+    // audit.cpp
+    Emitter emit_;
+    double audit_s_ = 0;
+    double audit_logged_s_ = 0;
+    mutable uint32_t audit_failed_ = 0;
+    mutable std::vector<uint64_t> audit_failed_models_;
+    nv_audit probe_{};          // compteurs du script nonovi-pnj.luau
+    double probe_seen_s_ = -100.0;
+    uint32_t near_peds_ = 0, near_peds_blocked_ = 0, near_vehicles_ = 0, copies_blocked_ = 0;
     double now_s_ = 0;
     double status_logged_s_ = 0;
     std::chrono::steady_clock::time_point last_wall_{};

@@ -149,6 +149,9 @@ pub struct Client {
     last_state_sent_us: u64,
     last_ping_us: u64,
     last_report_us: u64,
+    /// Audit de désynchronisation (voir [`SyncAudit`]) : partie mesurée par
+    /// le jeu (plugin), écarts mesurés ici, et heure du dernier envoi.
+    audit: AuditWindow,
     next_local_ref: u32,
     /// local_ref -> net_id une fois confirmé par le serveur.
     pub owned: BTreeMap<u32, Option<NetId>>,
@@ -212,6 +215,7 @@ impl Client {
             last_state_sent_us: 0,
             last_ping_us: 0,
             last_report_us: 0,
+            audit: AuditWindow::default(),
             next_local_ref: 1,
             owned: BTreeMap::new(),
             owned_states: HashMap::new(),
@@ -619,11 +623,14 @@ impl Client {
             target.pos[2] += target.vel[2] * lead_s;
         }
         if let Some(l) = local_pos {
-            self.counters.max_error_m = self.counters.max_error_m.max(dist(l, target.pos));
+            let err = dist(l, target.pos);
+            self.counters.max_error_m = self.counters.max_error_m.max(err);
+            self.audit.error_sample(r.kind.is_vehicle(), err);
         }
         let cmd = correct(local_pos, &target, &cfg);
         if matches!(cmd, Command::Snap { .. }) && local_pos.is_some() {
             self.counters.snaps = self.counters.snaps.saturating_add(1);
+            self.audit.snaps = self.audit.snaps.saturating_add(1);
         }
         Some((cmd, target))
     }
@@ -749,7 +756,82 @@ impl Client {
             },
         );
         self.packets_too_big = self.packets_too_big.saturating_add(failed);
+        let mut out = out;
+        if let Some(bytes) = self.audit.packet.take() {
+            if self.is_connected() {
+                out.push(bytes);
+            }
+        }
         out
+    }
+
+    /// Ferme la fenêtre d'audit (le plugin l'appelle toutes les
+    /// [`AUDIT_INTERVAL_US`]) avec les mesures du jeu ; le client y ajoute
+    /// les écarts et recalages de la fenêtre, et l'envoie au prochain tick.
+    pub fn send_audit(&mut self, game_part: SyncAudit) {
+        self.audit.close(game_part);
+    }
+
+    /// Dernier audit envoyé (affichage local, menu Diagnostic).
+    pub fn last_audit(&self) -> Option<&SyncAudit> {
+        self.audit.last.as_ref()
+    }
+}
+
+/// Intervalle entre deux audits de désynchronisation.
+pub const AUDIT_INTERVAL_US: u64 = 2_000_000;
+/// Échantillons d'écart gardés par fenêtre et par type (au-delà : ignorés).
+const AUDIT_MAX_SAMPLES: usize = 8192;
+
+/// Fenêtre de mesure de l'audit de désynchronisation.
+#[derive(Default)]
+struct AuditWindow {
+    vehicle_errors: Vec<f32>,
+    ped_errors: Vec<f32>,
+    snaps: u16,
+    /// Datagramme prêt, envoyé au prochain tick.
+    packet: Option<Vec<u8>>,
+    last: Option<SyncAudit>,
+}
+
+impl AuditWindow {
+    fn error_sample(&mut self, vehicle: bool, err: f32) {
+        let v = if vehicle { &mut self.vehicle_errors } else { &mut self.ped_errors };
+        if v.len() < AUDIT_MAX_SAMPLES && err.is_finite() {
+            v.push(err);
+        }
+    }
+
+    /// Moyenne et 95e centile (0 sans échantillon).
+    fn mean_p95(v: &mut [f32]) -> (f32, f32) {
+        if v.is_empty() {
+            return (0.0, 0.0);
+        }
+        v.sort_by(f32::total_cmp);
+        let mean = v.iter().sum::<f32>() / v.len() as f32;
+        let i = ((v.len() as f32 * 0.95).ceil() as usize).clamp(1, v.len()) - 1;
+        (mean, v[i])
+    }
+
+    /// Ferme la fenêtre et encode l'audit seul dans un datagramme de
+    /// séquence 0 (voir [`Message::SyncAudit`]).
+    fn close(&mut self, mut a: SyncAudit) {
+        (a.vehicle_error_mean_m, a.vehicle_error_p95_m) = Self::mean_p95(&mut self.vehicle_errors);
+        (a.ped_error_mean_m, a.ped_error_p95_m) = Self::mean_p95(&mut self.ped_errors);
+        a.snaps = self.snaps;
+        a.failed_models.truncate(MAX_AUDIT_MODELS);
+        self.vehicle_errors.clear();
+        self.ped_errors.clear();
+        self.snaps = 0;
+        self.packet = encode(&Packet {
+            protocol: PROTOCOL_VERSION,
+            seq: 0,
+            reliable: vec![],
+            acks: vec![],
+            unreliable: vec![Message::SyncAudit(a.clone())],
+        })
+        .ok();
+        self.last = Some(a);
     }
 }
 

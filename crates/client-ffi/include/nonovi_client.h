@@ -181,6 +181,33 @@ int32_t nv_remote_command(nv_client *c, uint32_t net_id, const nv_vec3 *local_po
 
 void nv_get_status(nv_client *c, nv_status *out);
 
+/* Audit de désynchronisation (diagnostic, toutes les 2 s). Les champs
+ * « _error_ » et « snaps » sont remplis par le client, pas par le jeu. */
+typedef struct nv_audit {
+    uint32_t game_vehicles;    /* véhicules montrés par le jeu autour du joueur (~60 m) */
+    uint32_t game_peds;        /* personnages, le mien exclu */
+    uint32_t private_vehicles; /* dont : ni partagés par moi, ni copies (invisibles pour les autres) */
+    uint32_t private_peds;
+    uint32_t copies_expected;  /* entités d'autres joueurs à portée de copie */
+    uint32_t copies_missing;   /* dont : sans copie vivante dans le jeu */
+    uint32_t create_failed;    /* créations de copies refusées pendant la fenêtre */
+    uint32_t failed_count;     /* modèles valides dans failed_models */
+    uint64_t failed_models[8];
+    float vehicle_error_mean_m, vehicle_error_p95_m;
+    float ped_error_mean_m, ped_error_p95_m;
+    uint32_t snaps;
+    /* Filtre de création VISE (script nonovi-pnj.luau), compteurs cumulés. */
+    uint32_t spawn_mode;  /* 0 absent, 1 observe, 2 bloque passants, 3 bloque tout */
+    uint32_t spawn_hooks; /* 1 : crochet passants actif, 2 : crochet véhicules actif */
+    uint32_t ped_seen, ped_blocked, vehicle_seen, vehicle_blocked;
+    uint32_t script_thread_peds, script_thread_vehicles;
+    uint32_t game_peds_near, game_peds_near_blocked, game_vehicles_near;
+    uint32_t copies_blocked;
+} nv_audit;
+
+void nv_send_audit(nv_client *c, const nv_audit *audit);
+int32_t nv_last_audit(nv_client *c, nv_audit *out);
+
 #ifdef __cplusplus
 }
 #endif
