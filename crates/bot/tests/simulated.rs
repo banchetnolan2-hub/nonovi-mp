@@ -992,3 +992,65 @@ fn wanted_stars_reach_the_other_player() {
     sim.run(1_000_000, &mut { drive });
     assert_eq!(sim.clients[1].1.remotes[&net].info.wanted, 0);
 }
+
+/// Conducteur et passager dans la même voiture, puis le conducteur (l'hôte)
+/// quitte la partie : la voiture reste, figée, le passager devient hôte et
+/// peut prendre le volant ; la partie continue sans lui.
+#[test]
+fn passenger_takes_the_wheel_when_the_host_driver_leaves() {
+    let mut sim = Sim::new(Link { latency_us: 35_000, jitter_us: 10_000, loss: 0.05 }, 71);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let alice_id = sim.clients[0].1.id;
+    let bob_id = sim.clients[1].1.id;
+    let car = sim.clients[0].1.spawn(EntityKind::Vehicle, 5);
+    let alice_ped = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let bob_ped = sim.clients[1].1.spawn(EntityKind::Player, 2);
+    let mut drive = |i: usize, c: &mut Client, t: f64| {
+        let (pos, rot, vel) = circle(0).at(t);
+        if i == 0 {
+            c.set_owned_state(car, pos, rot, vel);
+            c.set_owned_state(alice_ped, pos, rot, vel);
+        } else {
+            c.set_owned_state(bob_ped, pos, rot, vel);
+        }
+    };
+    sim.run(1_000_000, &mut drive);
+    let car_net = sim.clients[0].1.net_id(car).unwrap();
+    sim.clients[0].1.set_info(car, |i| i.seats = vec![alice_id]);
+    sim.clients[1].1.set_info(bob_ped, |i| i.passenger_of = Some((car_net, 0)));
+    sim.run(1_000_000, &mut drive);
+
+    // Chacun voit l'autre à sa place dans la voiture.
+    let bob = &sim.clients[1].1;
+    assert_eq!(bob.remotes[&car_net].info.seats.first().copied().flatten(), alice_id, "Bob voit Alice au volant");
+    let bob_ped_net = sim.clients[1].1.net_id(bob_ped).unwrap();
+    assert_eq!(sim.clients[0].1.remotes[&bob_ped_net].info.passenger_of, Some((car_net, 0)), "Alice voit Bob passager");
+    // Tant qu'Alice conduit, Bob ne peut pas prendre le volant.
+    sim.clients[1].1.take_ownership(car_net);
+    sim.run(1_000_000, &mut drive);
+    assert_eq!(sim.clients[1].1.remotes[&car_net].owner, alice_id, "refusé tant qu'Alice conduit");
+
+    // Alice part.
+    let (alice_addr, mut alice) = sim.clients.remove(0);
+    let bye = alice.disconnect();
+    sim.send(alice_addr, SERVER.parse().unwrap(), bye);
+    let mut drive_bob = |_: usize, c: &mut Client, t: f64| {
+        let (pos, rot, vel) = circle(0).at(t);
+        c.set_owned_state(bob_ped, pos, rot, vel);
+    };
+    sim.run(2_000_000, &mut drive_bob);
+    let bob = &sim.clients[0].1;
+    assert_eq!(bob.host, bob_id, "Bob devient l'hôte");
+    assert!(bob.remotes.contains_key(&car_net), "la voiture reste dans le monde");
+    assert_eq!(bob.remotes[&car_net].owner, None, "figée, sans propriétaire");
+    assert!(bob.remotes[&car_net].info.seats.iter().all(|s| s.is_none()), "le volant est libre");
+
+    // Bob prend le volant.
+    sim.clients[0].1.take_ownership(car_net);
+    sim.run(1_000_000, &mut drive_bob);
+    let bob = &sim.clients[0].1;
+    assert!(bob.owned.values().any(|n| *n == Some(car_net)), "Bob possède la voiture");
+}
