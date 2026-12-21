@@ -928,3 +928,42 @@ fn parked_cars_cost_little_and_still_follow_when_pushed() {
     let err = dist(shown, truth);
     assert!(err < 1.5, "la voiture poussée est suivie ({err:.2} m)");
 }
+
+/// Dégâts des véhicules : une voiture neuve est annoncée « neuve » (pas de
+/// moteur à 0 au premier envoi), puis ses dégâts et son état d'épave arrivent
+/// chez l'autre joueur, y compris après un changement de conducteur.
+#[test]
+fn vehicle_damage_reaches_the_other_player() {
+    let mut sim = Sim::new(Link { latency_us: 30_000, jitter_us: 8_000, loss: 0.05 }, 61);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let car = sim.clients[0].1.spawn(EntityKind::Vehicle, 9);
+    let drive = |i: usize, c: &mut Client, t: f64| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(car, pos, rot, vel);
+        }
+    };
+    sim.run(1_000_000, &mut { drive });
+    // Un autre réglage (conducteur) part avant toute lecture des dégâts.
+    let alice = sim.clients[0].1.id;
+    sim.clients[0].1.set_info(car, |i| i.seats = vec![alice]);
+    sim.run(1_000_000, &mut { drive });
+    let net = sim.clients[0].1.net_id(car).unwrap();
+    let info = &sim.clients[1].1.remotes[&net].info;
+    assert_eq!((info.body_health, info.engine_health), (1.0, 1.0), "voiture neuve chez Bob");
+
+    sim.clients[0].1.set_info(car, |i| {
+        i.body_health = 0.45;
+        i.engine_health = 0.2;
+    });
+    sim.run(1_000_000, &mut { drive });
+    let info = &sim.clients[1].1.remotes[&net].info;
+    assert_eq!((info.body_health, info.engine_health, info.dead), (0.45, 0.2, false));
+
+    sim.clients[0].1.set_info(car, |i| i.dead = true);
+    sim.run(1_000_000, &mut { drive });
+    assert!(sim.clients[1].1.remotes[&net].info.dead, "l'épave arrive chez Bob");
+}

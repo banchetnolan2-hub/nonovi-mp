@@ -81,6 +81,8 @@ typedef struct nv_remote_info {
     uint32_t passenger_of; /* personnage passager : id réseau du véhicule, 0 sinon */
     int32_t passenger_seat; /* et sa place (0 = premier passager) */
     uint32_t weapon;        /* personnage : arme en main (hachage du jeu, 0 : mains nues) */
+    float body_health;      /* véhicule : carrosserie, 0 à 1 (1 : neuf) ; dead = épave */
+    float engine_health;    /* véhicule : moteur, 0 à 1 */
 } nv_remote_info;
 
 typedef struct nv_command {
@@ -139,6 +141,8 @@ void nv_set_outfit(nv_client *c, uint32_t local_ref, const uint64_t *items, uint
 void nv_set_passenger(nv_client *c, uint32_t local_ref, uint32_t vehicle, int32_t seat);
 /* Personnage possédé : arme en main (hachage du jeu, 0 : mains nues). Envoyé s'il change. */
 void nv_set_weapon(nv_client *c, uint32_t local_ref, uint32_t weapon);
+/* Véhicule possédé : carrosserie et moteur (0 à 1), wrecked = 1 s'il est détruit. */
+void nv_set_vehicle_health(nv_client *c, uint32_t local_ref, float body, float engine, int32_t wrecked);
 /* Gestes de mon personnage local_ref : combinaison de NV_ACT_*, tirs depuis
  * le dernier envoi (au plus 4) et direction visée en degrés. À appeler quand
  * les gestes changent ou après des tirs. */

@@ -295,7 +295,14 @@ impl Client {
         if !self.owned.contains_key(&local_ref) {
             return;
         }
-        let info = self.owned_info.entry(local_ref).or_default();
+        // Une entité neuve est en pleine santé tant que le jeu n'a rien dit
+        // d'autre (sinon le premier envoi annoncerait un moteur à 0).
+        let info = self.owned_info.entry(local_ref).or_insert_with(|| VehicleInfo {
+            body_health: 1.0,
+            engine_health: 1.0,
+            health: 1.0,
+            ..VehicleInfo::default()
+        });
         let before = info.clone();
         f(info);
         if *info == before {

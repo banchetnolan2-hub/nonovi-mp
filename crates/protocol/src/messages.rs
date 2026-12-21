@@ -76,6 +76,9 @@ pub struct EntityState {
 pub struct VehicleInfo {
     /// Version, incrémentée par le serveur à chaque changement.
     pub version: u32,
+    /// Véhicule : carrosserie et moteur, de 0 (détruit) à 1 (neuf), comme les
+    /// natives GET_VEHICLE_*_HEALTH de la version 1.0.2.1. Le serveur met 1000
+    /// à la création : à lire comme « neuf ».
     pub body_health: f32,
     pub engine_health: f32,
     /// Occupants par siège : index 0 = conducteur.
@@ -85,7 +88,7 @@ pub struct VehicleInfo {
     pub driver_model: u64,
     /// Personnage : santé, de 0 (mort) à 1 (pleine).
     pub health: f32,
-    /// Personnage : mort chez son propriétaire.
+    /// Personnage : mort chez son propriétaire. Véhicule : épave (détruit).
     pub dead: bool,
     /// Personnage : vêtements portés, éléments d'une collection de tenue du
     /// jeu (u64 : kit dans les 32 bits bas, variante dans les 32 bits hauts),
