@@ -187,6 +187,11 @@ private:
         // Dégâts d'une copie de véhicule (vehicle_damage.cpp).
         double damage_check_s = -100.0;
         bool exploded = false;
+        // Aspect de la copie d'un véhicule (vehicle_look.cpp).
+        std::vector<uint32_t> look_target; // aspect voulu par le propriétaire
+        int look_rounds = 0;               // passes faites pour cet aspect
+        double look_next_s = 0;            // prochaine vérification
+        bool look_done = false;            // copie conforme (ou abandon)
         int32_t wanted_seen = 0; // étoiles déjà annoncées (police.cpp)
     };
 
@@ -198,6 +203,8 @@ private:
         bool driver_model_sent = false; // trafic (hôte) : modèle du conducteur annoncé
         NativeHandle puppet_driver{};    // conducteur gardé d'une copie devenue mienne
         uint32_t act_sent = 0;           // passant (hôte) : gestes déjà annoncés
+        double look_read_s = -100.0;     // dernière lecture de son aspect
+        std::vector<uint32_t> look_sent{}; // aspect annoncé (vehicle_look.cpp)
     };
 
     // Monde de l'hôte (host_world.cpp).
@@ -250,6 +257,9 @@ private:
     // Dégâts des véhicules (vehicle_damage.cpp).
     void update_my_vehicle_damage();
     void update_copy_vehicle_damage(Copy& c, const nv_remote_info& r);
+    // Aspect des véhicules (vehicle_look.cpp).
+    void update_my_vehicle_looks();
+    void update_copy_vehicle_look(uint32_t net_id, Copy& c, const nv_remote_info& r);
     void on_action(const nv_event& e);
     void replay_actions(Copy& c);
     void replay_punch(Copy& c, const std::string& who);
@@ -366,6 +376,8 @@ private:
     double vehicle_damage_read_s_ = -100.0;
     int vehicle_damage_applied_ = 0; // copies remises aux dégâts du propriétaire (journal)
     int vehicles_exploded_ = 0;
+    int look_budget_ = 0;     // copies retouchées encore permises ce tick
+    int looks_applied_ = 0;   // copies mises à l'aspect du propriétaire (journal)
     int seated_hits_ = 0;
     double wanted_read_s_ = -100.0;
     int32_t my_wanted_ = 0; // mes étoiles (0 : pas recherché)

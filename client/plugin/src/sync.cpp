@@ -70,6 +70,7 @@ void Sync::log(const std::string& line)
 void Sync::tick(double dt_s)
 {
     now_s_ += dt_s;
+    look_budget_ = 2; // doc VISE : au plus 2 voitures retouchées par tick
     // Diagnostic : un trou entre deux ticks (horloge réelle, le dt de VISE peut
     // être borné) veut dire que rien n'a été envoyé au serveur pendant ce temps.
     const auto wall = std::chrono::steady_clock::now();
@@ -123,13 +124,13 @@ void Sync::log_status()
     status_logged_s_ = now_s_;
     nv_status st{};
     nv_get_status(client_, &st);
-    char line[480];
+    char line[640];
     std::snprintf(line, sizeof line,
                   "état : %s, ping %.0f ms, délai %.0f ms, %u à moi, %u des autres (%zu copies en jeu), figées %u, "
-                  "recalages %u, personnages téléportés %d, gestes rejoués %d, tirs montrés %d, voitures échangées %d, dégâts recopiés %d, explosions %d, coups en voiture %d, erreurs réseau %llu, "
+                  "recalages %u, personnages téléportés %d, gestes rejoués %d, tirs montrés %d, voitures échangées %d, dégâts recopiés %d, aspects recopiés %d, explosions %d, coups en voiture %d, erreurs réseau %llu, "
                   "internes %llu",
                   st.connected ? "connecté" : "non connecté", st.rtt_ms, st.delay_ms, st.owned, st.remotes,
-                  copies_.size(), st.stale, st.snaps, ped_snaps_, acts_replayed_, shots_replayed_, traffic_swaps_, vehicle_damage_applied_, vehicles_exploded_, seated_hits_, static_cast<unsigned long long>(st.io_errors),
+                  copies_.size(), st.stale, st.snaps, ped_snaps_, acts_replayed_, shots_replayed_, traffic_swaps_, vehicle_damage_applied_, looks_applied_, vehicles_exploded_, seated_hits_, static_cast<unsigned long long>(st.io_errors),
                   static_cast<unsigned long long>(st.internal_errors));
     log(line);
     ped_snaps_ = 0;
@@ -139,6 +140,7 @@ void Sync::log_status()
     shots_replayed_ = 0;
     traffic_swaps_ = 0;
     vehicle_damage_applied_ = 0;
+    looks_applied_ = 0;
     vehicles_exploded_ = 0;
     seated_hits_ = 0;
 }
@@ -588,6 +590,7 @@ void Sync::update_copies(double)
 
         // Véhicule.
         update_copy_vehicle_damage(c, r);
+        update_copy_vehicle_look(r.net_id, c, r);
         if (cmd.cmd == NV_CMD_FREEZE) {
             if (!c.frozen) {
                 game_.place(c.handle, v(cmd.pos), v(cmd.rot_deg), Vec3{});
@@ -691,7 +694,7 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
                 c.marker = game_.add_marker(c.marker_pos);
             set_phase(c, Phase::Live);
             if (vehicle)
-                log("copie " + who + " créée (recherche flags=" + std::to_string(flags) + ")");
+                log("copie " + who + " créée (modèle " + hex(c.model) + ", recherche flags=" + std::to_string(flags) + ")");
             else if (c.kind == NV_KIND_AMBIENT_PED)
                 ; // des dizaines de passants : pas de message pour chacun
             else
