@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use nonovi_protocol::{DEFAULT_PORT, MAX_DATAGRAM};
 use nonovi_server::{Config, Server};
+use nonovi_update::{is_update_datagram, Catalog};
 
 #[derive(Parser, Debug)]
 #[command(about = "Serveur de session NonoVI")]
@@ -28,6 +29,10 @@ struct Args {
     /// Fréquence de diffusion des états (Hz).
     #[arg(long, default_value_t = 30)]
     rate: u16,
+    /// Dossier des mises à jour servies aux lanceurs « Jouer-NonoVI » des invités
+    /// (nonovi-client.asi, Jouer-NonoVI.exe). Par défaut : `maj` à côté du serveur.
+    #[arg(long)]
+    updates: Option<std::path::PathBuf>,
 }
 
 /// Mot de passe lu dans `nonovi.ini` à côté du programme (ligne `password=`).
@@ -52,10 +57,27 @@ fn main() -> std::io::Result<()> {
     } else {
         tracing::info!("mot de passe activé ({} caractères)", password.chars().count());
     }
-    let cfg =
-        Config { password, max_players: args.max_players, send_rate_hz: args.rate.clamp(1, 60), ..Config::default() };
+    let cfg = Config {
+        password: password.clone(),
+        max_players: args.max_players,
+        send_rate_hz: args.rate.clamp(1, 60),
+        ..Config::default()
+    };
     let tick = Duration::from_micros(1_000_000 / u64::from(cfg.send_rate_hz));
     let mut server = Server::new(cfg);
+
+    let updates_dir = args
+        .updates
+        .or_else(|| Some(std::env::current_exe().ok()?.parent()?.join("maj")))
+        .unwrap_or_else(|| "maj".into());
+    let mut updates = Catalog::new(updates_dir, &password);
+    let served = updates.refresh_all();
+    if served.is_empty() {
+        tracing::info!("mises à jour : rien à servir dans {}", updates.dir().display());
+    }
+    for line in served {
+        tracing::info!("{line}");
+    }
 
     let socket = UdpSocket::bind(args.bind)?;
     tracing::info!("joueurs : udp {}", socket.local_addr()?);
@@ -71,6 +93,16 @@ fn main() -> std::io::Result<()> {
         let wait = next_tick.saturating_duration_since(Instant::now()).max(Duration::from_micros(100));
         socket.set_read_timeout(Some(wait))?;
         match socket.recv_from(&mut buf) {
+            Ok((len, from)) if is_update_datagram(&buf[..len]) => {
+                // Lanceur d'un invité : hors session de jeu, format figé (voir nonovi-update).
+                let (reply, log) = updates.handle(&buf[..len]);
+                if let Some(line) = log {
+                    tracing::info!("{line}");
+                }
+                if let Some(bytes) = reply {
+                    send(&socket, from, &bytes);
+                }
+            }
             Ok((len, from)) => {
                 for (to, bytes) in server.handle(from, &buf[..len], now_us()) {
                     send(&socket, to, &bytes);
