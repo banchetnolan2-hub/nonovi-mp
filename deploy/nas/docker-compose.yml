@@ -1,0 +1,24 @@
+# Serveur NonoVI sur un NAS (UGREEN UGOS Pro, Synology, n'importe quel Docker
+# sur processeur Intel/AMD 64 bits).
+#
+# Le dossier du projet contient : nonovi-server (programme Linux), nonovi.ini
+# (ligne « password= »), et maj/ (nonovi-client.asi, Jouer-NonoVI.exe servis
+# aux lanceurs des joueurs). Il est monté dans le conteneur en /nonovi.
+#
+# Pas d'image à construire : le programme est statique (musl) et tourne tel
+# quel sur une petite image Alpine officielle.
+services:
+  nonovi:
+    image: alpine:3.20
+    container_name: nonovi-serveur
+    restart: unless-stopped
+    working_dir: /nonovi
+    volumes:
+      - ./:/nonovi
+    # chmod : un fichier copié par l'explorateur du NAS perd souvent le droit
+    # d'exécution. Diagnostic HTTP ouvert au réseau de la maison (port 7879,
+    # NE PAS le rediriger dans la box : il montre les adresses des joueurs).
+    command: ["sh", "-c", "chmod +x /nonovi/nonovi-server && exec /nonovi/nonovi-server --diag 0.0.0.0:7879"]
+    ports:
+      - "7878:7878/udp" # joueurs (à rediriger dans la box vers le NAS)
+      - "7879:7879/tcp" # tableau de diagnostic, maison seulement
