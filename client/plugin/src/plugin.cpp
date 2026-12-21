@@ -463,7 +463,7 @@ std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s, int tab)
         MenuRow tags{MenuRow::Kind::TagsToggle, "Pseudos au-dessus des têtes"};
         tags.toggle = g.tags_visible.load() ? 1 : 0;
         rows.push_back(tags);
-        MenuRow hud{MenuRow::Kind::HudToggle, "Cadre NonoVI en haut à gauche (F7)"};
+        MenuRow hud{MenuRow::Kind::HudToggle, "Cadre NonoVI en haut à droite (F7)"};
         hud.toggle = g.hud_visible.load() ? 1 : 0;
         rows.push_back(hud);
     }
@@ -780,7 +780,7 @@ void draw_tags(const Ui& ui, const std::vector<nonovi::NameTag>& tags)
     }
 }
 
-// Cadre compact en haut à gauche (F7) : l'essentiel d'un coup d'œil.
+// Cadre compact en haut à droite (F7) : l'essentiel d'un coup d'œil.
 void draw_badge(const Ui& ui, const nonovi::HudSnapshot& s)
 {
     const auto& st = s.status;
@@ -804,12 +804,14 @@ void draw_badge(const Ui& ui, const nonovi::HudSnapshot& s)
         dot = quality(std::max(st.rtt_ms, st.loss_pct * 20.0f), 80, 150);
     }
     const float tw = ui.measure(line, 15, VISE_TEXT_WEIGHT_SEMIBOLD);
+    // En haut à droite (demande de Nolan, 21/12).
     const float bw = 96 + tw + 26;
-    ui.rect(14, 14, bw, 36, theme::kPanel.alpha(0.85f), 18);
-    ui.rect(14, 14, 84, 36, theme::kPink.alpha(0.9f), 18);
-    ui.text(56, 22, "NonoVI", 15, theme::kText, VISE_TEXT_ALIGN_CENTER, VISE_TEXT_WEIGHT_BOLD);
-    ui.rect(110, 27, 10, 10, dot, 5);
-    ui.text(128, 23, line, 15, theme::kText, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
+    const float x = ui.w() - bw - 14;
+    ui.rect(x, 14, bw, 36, theme::kPanel.alpha(0.85f), 18);
+    ui.rect(x, 14, 84, 36, theme::kPink.alpha(0.9f), 18);
+    ui.text(x + 42, 22, "NonoVI", 15, theme::kText, VISE_TEXT_ALIGN_CENTER, VISE_TEXT_WEIGHT_BOLD);
+    ui.rect(x + 96, 27, 10, 10, dot, 5);
+    ui.text(x + 114, 23, line, 15, theme::kText, VISE_TEXT_ALIGN_LEFT, VISE_TEXT_WEIGHT_SEMIBOLD);
 }
 
 void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
