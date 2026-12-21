@@ -105,6 +105,30 @@ void Sync::on_vehicle_spawn_event(std::string_view j)
         candidates_.push_back(c);
 }
 
+void Sync::leave()
+{
+    for (auto& [id, c] : copies_)
+        drop(c);
+    copies_.clear();
+    for (auto& [ref, o] : owned_)
+        game_.remove(o.puppet_driver);
+    owned_.clear();
+    if (travel_ != Travel::None) {
+        game_.stop_load_scene();
+        travel_ = Travel::None;
+    }
+    if (role_ == Role::Guest) {
+        game_.set_traffic_cap(1.0f);
+        game_.enable_all_parked_generators();
+    }
+    if (weather_frozen_) {
+        game_.release_weather();
+        weather_frozen_ = false;
+    }
+    role_ = Role::Unknown;
+    log("je quitte la partie : copies retirées, mon jeu reprend son propre monde");
+}
+
 void Sync::update_role()
 {
     nv_status st{};
