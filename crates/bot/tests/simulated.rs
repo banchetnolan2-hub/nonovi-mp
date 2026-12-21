@@ -872,3 +872,59 @@ fn jumps_and_shots_reach_the_other_player() {
         "Alice ne reçoit pas ses propres gestes, ni ceux annoncés à sa place"
     );
 }
+
+/// Voitures garées de l'hôte : envoyées 5 fois par seconde au lieu de 30
+/// tant qu'elles ne bougent pas, sans jamais passer en « figée » chez l'autre
+/// joueur ; celle qu'on pousse repart tout de suite à 30 états par seconde.
+#[test]
+fn parked_cars_cost_little_and_still_follow_when_pushed() {
+    let mut sim = Sim::new(Link { latency_us: 40_000, jitter_us: 10_000, loss: 0.05 }, 53);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let parked: Vec<u32> = (0..30).map(|i| sim.clients[0].1.spawn(EntityKind::Ambient, 200 + i)).collect();
+    let spot = |i: usize| [10.0 * i as f32, 50.0, 30.0];
+    let pushed_at = 4.0;
+    let pushed = |t: f64| -> ([f32; 3], [f32; 3]) {
+        // Voiture 0 : poussée à 3 m/s vers l'est à partir de pushed_at.
+        let dt = (t - pushed_at).max(0.0) as f32;
+        let v = if t >= pushed_at { 3.0 } else { 0.0 };
+        ([dt * 3.0, 50.0, 30.0], [v, 0.0, 0.0])
+    };
+    let mut drive = |i: usize, c: &mut Client, t: f64| {
+        if i == 0 {
+            for (k, r) in parked.iter().enumerate() {
+                let (pos, vel) = if k == 0 { pushed(t) } else { (spot(k), [0.0; 3]) };
+                c.set_owned_state(*r, pos, [0.0, 0.0, 90.0], vel);
+            }
+        }
+    };
+    sim.run(1_000_000, &mut drive);
+    let nets: Vec<NetId> = parked.iter().map(|r| sim.clients[0].1.net_id(*r).unwrap()).collect();
+    let skipped_before = sim.clients[0].1.idle_skipped;
+    let sent_before = sim.clients[0].1.states_sent;
+    let mut stale = 0;
+    while sim.now < (pushed_at * 1e6) as u64 {
+        sim.run(20_000, &mut drive);
+        let now = sim.now;
+        let bob = &mut sim.clients[1].1;
+        for n in &nets {
+            if let Some((_, s)) = bob.remote_command(*n, None, now) {
+                stale += usize::from(matches!(s.mode, nonovi_sync::Mode::Stale { .. }));
+            }
+        }
+    }
+    let skipped = sim.clients[0].1.idle_skipped - skipped_before;
+    let sent = sim.clients[0].1.states_sent - sent_before;
+    eprintln!("voitures garées : {sent} états envoyés, {skipped} évités");
+    assert!(skipped > 3 * sent, "au moins 75 % des états évités : {sent} envoyés, {skipped} évités");
+    assert_eq!(stale, 0, "aucune voiture garée ne passe en « figée » chez Bob");
+
+    // Poussée : 1 s après, la copie suit à moins de 1,5 m.
+    sim.run(1_000_000, &mut drive);
+    let truth = pushed(sim.now as f64 / 1e6).0;
+    let shown = sim.clients[1].1.remotes[&nets[0]].puppet.expect("copie").pos;
+    let err = dist(shown, truth);
+    assert!(err < 1.5, "la voiture poussée est suivie ({err:.2} m)");
+}

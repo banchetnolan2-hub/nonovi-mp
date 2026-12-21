@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 namespace nonovi {
 
@@ -35,7 +36,9 @@ namespace {
 
 constexpr float kTrafficRange = 150.0f;      // au-delà, un véhicule du trafic n'est plus partagé
 constexpr float kAdoptRange = 120.0f;        // et n'est pas adopté au-delà de cette distance
-constexpr int kMaxTraffic = 40;              // le serveur en accepte 48
+constexpr int kMaxTraffic = 48;              // le serveur en accepte 56
+constexpr float kSwapMargin = 30.0f;         // échange : la nouvelle est 30 m plus près d'un joueur
+constexpr int kMaxSwapsPerScan = 2;
 constexpr double kCandidateMinAge = 0.1;     // le véhicule apparaît un tick ou deux après l'événement
 constexpr double kCandidateMaxAge = 3.0;
 constexpr float kCandidateRadius = 6.0f;
@@ -138,6 +141,60 @@ int Sync::traffic_count() const
     return static_cast<int>(std::count_if(copies_.begin(), copies_.end(), [](auto& c) {
         return c.second.kind == NV_KIND_AMBIENT && c.second.handle.valid();
     }));
+}
+
+// Distance au joueur le plus proche (moi ou la copie d'un autre joueur).
+float Sync::nearest_player_dist(Vec3 p) const
+{
+    float best = std::numeric_limits<float>::max();
+    for (const auto& [_, at] : player_pos_)
+        best = std::min(best, dist(p, at));
+    return best;
+}
+
+// Plafond atteint (en ville, voitures garées et trafic dépassent vite 48) :
+// les voitures partagées doivent être celles que les joueurs VOIENT. Avant,
+// les premières trouvées restaient partagées, même loin, et une voiture garée
+// juste à côté de l'invité pouvait ne jamais l'être (Nolan, 20/12 : « on ne
+// voit pas les mêmes voitures garées »). Maintenant une voiture non partagée
+// nettement plus proche d'un joueur prend la place de la plus éloignée.
+void Sync::swap_for_closer(const std::vector<NativeHandle>& found)
+{
+    if (traffic_count() < kMaxTraffic || player_pos_.empty())
+        return;
+    for (int swaps = 0; swaps < kMaxSwapsPerScan; ++swaps) {
+        // La plus proche des voitures non partagées...
+        NativeHandle best{};
+        float best_d = std::numeric_limits<float>::max();
+        for (const NativeHandle v : found) {
+            if (handle_in_use(v) || !game_.exists(v))
+                continue;
+            const float d = nearest_player_dist(game_.entity(v).coords());
+            if (d < best_d) {
+                best_d = d;
+                best = v;
+            }
+        }
+        // ... contre la plus éloignée des partagées.
+        auto farthest = owned_.end();
+        float farthest_d = -1.0f;
+        for (auto it = owned_.begin(); it != owned_.end(); ++it) {
+            if (it->second.kind != NV_KIND_AMBIENT || !game_.exists(it->second.handle))
+                continue;
+            const float d = nearest_player_dist(game_.entity(it->second.handle).coords());
+            if (d > farthest_d) {
+                farthest_d = d;
+                farthest = it;
+            }
+        }
+        if (!best.valid() || farthest == owned_.end() || best_d + kSwapMargin >= farthest_d)
+            return;
+        game_.remove(farthest->second.puppet_driver);
+        nv_despawn(client_, farthest->first);
+        owned_.erase(farthest);
+        share_ambient(best, game_.model_of(best));
+        ++traffic_swaps_;
+    }
 }
 
 void Sync::share_ambient(NativeHandle veh, uint64_t model)
@@ -264,6 +321,7 @@ void Sync::update_traffic_host()
         for (const NativeHandle v : found)
             if (!handle_in_use(v) && dist(game_.entity(v).coords(), me) <= kAdoptRange)
                 share_ambient(v, game_.model_of(v));
+        swap_for_closer(found);
         share_peds(me);
     }
 
