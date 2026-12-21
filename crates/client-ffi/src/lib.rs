@@ -95,6 +95,8 @@ pub struct NvRemoteInfo {
     /// Véhicule : carrosserie et moteur, de 0 à 1 (1 : neuf).
     pub body_health: f32,
     pub engine_health: f32,
+    /// Joueur : étoiles de recherche (0 à 6).
+    pub wanted: i32,
 }
 
 #[repr(C)]
@@ -354,6 +356,16 @@ pub unsafe extern "C" fn nv_set_vehicle_health(c: *mut NvClient, local_ref: u32,
     })
 }
 
+/// Mon personnage : étoiles de recherche (0 à 6).
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_wanted(c: *mut NvClient, local_ref: u32, stars: i32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            c.udp.client.set_info(local_ref, |i| i.wanted = stars.clamp(0, 6) as u8);
+        }
+    })
+}
+
 /// Personnage possédé : vêtements portés (`n` éléments de collection de
 /// tenue, au plus `MAX_OUTFIT_ITEMS` gardés). Envoyé seulement s'ils changent.
 #[no_mangle]
@@ -499,6 +511,7 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             weapon: r.info.weapon,
             body_health: if r.info.version == 0 { 1.0 } else { r.info.body_health.clamp(0.0, 1.0) },
             engine_health: if r.info.version == 0 { 1.0 } else { r.info.engine_health.clamp(0.0, 1.0) },
+            wanted: i32::from(r.info.wanted),
         };
         1
     })

@@ -144,6 +144,7 @@ private:
         // Dégâts d'une copie de véhicule (vehicle_damage.cpp).
         double damage_check_s = -100.0;
         bool exploded = false;
+        int32_t wanted_seen = 0; // étoiles déjà annoncées (police.cpp)
     };
 
     struct Owned {
@@ -198,6 +199,9 @@ private:
     void drop_outfit(Copy& c) const;
     // Gestes : saut, escalade, chute, tirs (actions.cpp).
     void update_my_actions();
+    // Police (police.cpp).
+    void update_my_wanted();
+    void update_copy_wanted(Copy& c, const nv_remote_info& r);
     // Dégâts des véhicules (vehicle_damage.cpp).
     void update_my_vehicle_damage();
     void update_copy_vehicle_damage(Copy& c, const nv_remote_info& r);
@@ -309,7 +313,9 @@ private:
     double vehicle_damage_read_s_ = -100.0;
     int vehicle_damage_applied_ = 0; // copies remises aux dégâts du propriétaire (journal)
     int vehicles_exploded_ = 0;
-    int seated_hits_ = 0; // coups transmis à des joueurs assis en voiture (journal) // voitures échangées pour une plus proche d'un joueur (journal)
+    int seated_hits_ = 0;
+    double wanted_read_s_ = -100.0;
+    int32_t my_wanted_ = 0; // mes étoiles (0 : pas recherché) // coups transmis à des joueurs assis en voiture (journal) // voitures échangées pour une plus proche d'un joueur (journal)
     uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;

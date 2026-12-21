@@ -385,6 +385,13 @@ public:
         (void)inv_.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
     }
 
+    // Mes étoiles de recherche (PLAYER::GET_PLAYER_WANTED_LEVEL, 0 à 6).
+    [[nodiscard]] int32_t my_wanted_level() const
+    {
+        const int32_t w = vise::game::Player::local(inv_).get_wanted_level();
+        return std::clamp(w, 0, 6);
+    }
+
     // ---- dégâts des véhicules (vehicle_damage.cpp) --------------------------------------
     [[nodiscard]] VehicleDamage vehicle_damage(NativeHandle veh) const
     {

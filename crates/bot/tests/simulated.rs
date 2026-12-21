@@ -967,3 +967,28 @@ fn vehicle_damage_reaches_the_other_player() {
     sim.run(1_000_000, &mut { drive });
     assert!(sim.clients[1].1.remotes[&net].info.dead, "l'épave arrive chez Bob");
 }
+
+/// Étoiles de recherche : celles d'Alice arrivent chez Bob, et leur retour à 0 aussi.
+#[test]
+fn wanted_stars_reach_the_other_player() {
+    let mut sim = Sim::new(Link { latency_us: 30_000, jitter_us: 8_000, loss: 0.05 }, 67);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let me = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let drive = |i: usize, c: &mut Client, t: f64| {
+        if i == 0 {
+            let (pos, rot, vel) = circle(0).at(t);
+            c.set_owned_state(me, pos, rot, vel);
+        }
+    };
+    sim.run(1_000_000, &mut { drive });
+    let net = sim.clients[0].1.net_id(me).unwrap();
+    sim.clients[0].1.set_info(me, |i| i.wanted = 3);
+    sim.run(1_000_000, &mut { drive });
+    assert_eq!(sim.clients[1].1.remotes[&net].info.wanted, 3);
+    sim.clients[0].1.set_info(me, |i| i.wanted = 0);
+    sim.run(1_000_000, &mut { drive });
+    assert_eq!(sim.clients[1].1.remotes[&net].info.wanted, 0);
+}

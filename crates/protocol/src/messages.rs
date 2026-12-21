@@ -100,6 +100,8 @@ pub struct VehicleInfo {
     pub passenger_of: Option<(NetId, u8)>,
     /// Personnage : arme en main (hachage JOAAT 32 bits du jeu, 0 : mains nues).
     pub weapon: u32,
+    /// Joueur : étoiles de recherche par la police chez lui (0 à 6).
+    pub wanted: u8,
 }
 
 /// Nombre maximal d'éléments de tenue transmis (une tenue complète en compte ~40).
