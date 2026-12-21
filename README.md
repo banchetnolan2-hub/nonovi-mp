@@ -5,6 +5,11 @@ pour synchroniser plusieurs instances du jeu lancées avec VODKA. Tout ce qui
 peut se tester **sans le jeu** est en Rust et couvert par des tests ; le
 plugin C++ ne fait que lire et piloter les entités du jeu.
 
+> **Projet de fans, non officiel.** NonoVI n'est ni lié à Rockstar Games ou
+> Take-Two Interactive, ni approuvé par eux. Ce dépôt ne contient aucun fichier
+> du jeu : il faut posséder le jeu et le lancer soi-même. Les marques citées
+> appartiennent à leurs propriétaires.
+
 L'audit qui justifie ces choix : [Audit multijoueur NonoVI](https://claude.ai/artifact/SufuRLsDfccYrVKbaTDMEZ).
 
 ## Contenu
@@ -84,3 +89,16 @@ Un datagramme UDP (1 200 octets maximum) contient un numéro de séquence, des
 messages fiables numérotés (renvoyés toutes les 200 ms jusqu'à accusé de
 réception), des accusés et des messages non fiables (états, ping). Un état
 d'entité pèse environ 40 octets. Voir `crates/protocol/src/messages.rs`.
+
+## Licence et crédits
+
+Code sous licence MIT : voir [LICENSE](LICENSE).
+
+- Projet de banchetnolan2-hub.
+- Code écrit avec **Claude** (Anthropic), assistant de programmation : ses
+  commits portent la ligne `Co-Authored-By: Claude`.
+- Le plugin utilise les en-têtes du SDK [VISE](https://github.com/letilav0/VISE)
+  (MIT), téléchargés à la construction et non copiés ici.
+- Idées de synchronisation étudiées dans les mods 4PlayersCoop et VI-MP
+  (GPL-3.0) : reprises comme idées et réécrites, la source est citée dans les
+  commentaires, aucun code n'en est copié.
