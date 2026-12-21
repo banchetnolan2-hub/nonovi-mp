@@ -70,6 +70,10 @@ public:
     Sync& operator=(const Sync&) = delete;
 
     void tick(double dt_s);
+    // Quitter la partie (menu F2), depuis le tick : retire toutes les copies,
+    // rend au jeu son trafic, sa météo et ses voitures garées. Mes propres
+    // véhicules et passants restent dans mon jeu.
+    void leave();
     // Événement « vise:vehicle_spawn » de VISE (thread du tick) : un véhicule
     // vient d'être créé par le jeu. Chez l'hôte, c'est ainsi qu'on découvre le trafic.
     void on_vehicle_spawn_event(std::string_view payload_json);

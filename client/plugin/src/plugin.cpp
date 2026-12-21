@@ -57,7 +57,7 @@ struct Config {
 
 // Une ligne du menu F2.
 struct MenuRow {
-    enum class Kind { GoTo, LandToggle, HudToggle, Connect, Close } kind;
+    enum class Kind { GoTo, LandToggle, HudToggle, Connect, Leave, Close } kind;
     std::string label;
     int32_t player = -1;
     bool enabled = true;
@@ -86,6 +86,7 @@ struct State {
     // asking = affichée ; choice = -1 en attente, 0 jouer seul, 1 rejoindre.
     std::atomic<bool> asking{false};
     std::atomic<int> choice{-1};
+    std::atomic<bool> pending_leave{false}; // « Quitter la partie » demandé (menu F2)
     std::atomic<bool> solo{false};       // a choisi de jouer seul (le menu F2 propose de rejoindre)
     std::atomic<bool> screen_ready{false}; // écran du jeu visible (lu par le tick)
     std::mutex hud_mutex;
@@ -252,6 +253,18 @@ void VISE_CALL on_tick(void*, double dt)
         if (g.asking.load() && g.game)
             g.screen_ready = g.game->screen_visible();
         handle_choice();
+        if (g.pending_leave.exchange(false) && g.sync) {
+            g.sync->leave();
+            g.sync.reset();
+            nv_destroy(g.client); // annonce le départ au serveur
+            g.client = nullptr;
+            g.solo = true;
+            {
+                std::lock_guard lock(g.hud_mutex);
+                g.hud = nonovi::HudSnapshot{};
+            }
+            log_line("partie quittée : F2 pour la rejoindre de nouveau");
+        }
         if (!g.sync)
             return;
         if (const int land = g.pending_land.exchange(-1); land >= 0) {
@@ -308,6 +321,7 @@ std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s)
                     std::string("Atterrir chez l'hôte en arrivant : ") + (s.land_on_host ? "OUI" : "NON")});
     rows.push_back({MenuRow::Kind::HudToggle,
                     std::string("Diagnostic (F7) : ") + (g.hud_visible.load() ? "affiché" : "masqué")});
+    rows.push_back({MenuRow::Kind::Leave, "Quitter la partie (jouer seul)"});
     rows.push_back({MenuRow::Kind::Close, "Fermer le menu"});
     return rows;
 }
@@ -408,6 +422,10 @@ void menu_key(uint32_t vk)
             break;
         case MenuRow::Kind::Connect:
             g.choice = 1; // connexion faite au prochain tick
+            g.menu_open = false;
+            break;
+        case MenuRow::Kind::Leave:
+            g.pending_leave = true; // fait au prochain tick (natives)
             g.menu_open = false;
             break;
         case MenuRow::Kind::Close:
