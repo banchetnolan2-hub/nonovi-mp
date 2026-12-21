@@ -549,16 +549,16 @@ void Sync::update_proximity_ownership()
         auto op = player_pos_.find(c.owner);
         const float d_owner = op != player_pos_.end() ? dist(car, op->second) : kFar;
         const bool closer = d_me < kTakeRange && d_me + kTakeMargin < d_owner;
-        const bool host_takes_back = role_ == Role::Host && d_owner > kReturnRange;
+        // Le joueur qui fait vivre cette zone reprend une voiture dont le
+        // propriétaire s'est éloigné.
+        const bool host_takes_back = populating_ && d_owner > kReturnRange && d_me < d_owner;
         if (closer || host_takes_back) {
             nv_take_ownership(client_, net_id);
             c.ownership_asked_s = now_s_;
         }
     }
 
-    // Hôte : modèle du conducteur IA de chaque voiture du trafic, annoncé une fois.
-    if (role_ != Role::Host)
-        return;
+    // Modèle du conducteur IA de chaque voiture du trafic à moi, annoncé une fois.
     for (auto& [ref, o] : owned_) {
         if (o.kind != NV_KIND_AMBIENT || o.driver_model_sent || nv_net_id(client_, ref) == 0)
             continue;

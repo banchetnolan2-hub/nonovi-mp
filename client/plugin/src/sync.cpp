@@ -11,6 +11,8 @@ namespace {
 
 // Délais de création d'une copie (secondes).
 constexpr double kModelTimeout = 15.0;  // chargement du modèle
+constexpr float kCopyRange = 350.0f;     // trafic d'un autre joueur recopié jusqu'à cette distance
+constexpr float kCopyDropRange = 450.0f; // et retiré au-delà (écart : pas de va-et-vient)
 constexpr double kCreateTimeout = 5.0;  // file de création du jeu occupée
 constexpr double kFindTimeout = 5.0;    // entité créée mais pas encore retrouvée
 constexpr double kRetryDelay = 10.0;    // pause avant un nouvel essai
@@ -93,11 +95,14 @@ void Sync::tick(double dt_s)
     const auto t0 = clock::now();
     update_mine(dt_s);
     update_role();
+    update_zone();
     const auto t1 = clock::now();
-    if (role_ == Role::Host)
-        update_traffic_host();
-    else if (role_ == Role::Guest)
-        update_traffic_guest();
+    if (role_ != Role::Unknown) {
+        if (populating_)
+            update_traffic_host();
+        else
+            update_traffic_guest();
+    }
     const auto t2 = clock::now();
     update_copies(dt_s);
     const auto t3 = clock::now();
@@ -464,6 +469,9 @@ bool Sync::handle_in_use(NativeHandle h) const
 
 void Sync::update_copies(double)
 {
+    dormant_copies_ = 0;
+    if (my_ped_.valid())
+        me_pos_ = game_.entity(my_ped_).coords();
     // Liste des entités distantes, véhicules d'abord : un ped au volant a besoin de sa voiture.
     std::vector<nv_remote_info> remotes(nv_remote_count(client_));
     for (uint32_t i = 0; i < remotes.size(); ++i)
@@ -537,6 +545,28 @@ void Sync::update_copies(double)
         if (c.kind == NV_KIND_PLAYER && r.owner >= 0) { // pour le menu F2 et l'arrivée chez l'hôte
             player_target_[r.owner] = v(cmd.pos);
             player_yaw_[r.owner] = cmd.rot_deg.z;
+        }
+
+        // Monde par zones : le trafic et les passants d'un joueur loin de moi
+        // ne sont pas recopiés dans mon jeu (des dizaines de voitures à
+        // l'autre bout de la carte pour rien) ; la copie se crée en approchant.
+        if (is_ambient_kind(c.kind) && my_ped_.valid()) {
+            const float d = dist(v(cmd.pos), me_pos_);
+            if (!live && c.phase == Phase::LoadModel && d > kCopyRange) {
+                ++dormant_copies_;
+                continue;
+            }
+            if (live && d > kCopyDropRange) {
+                drop(c);
+                Copy fresh;
+                fresh.kind = c.kind;
+                fresh.model = c.model;
+                fresh.owner = c.owner;
+                fresh.driver_model = c.driver_model;
+                fresh.since_s = now_s_;
+                c = std::move(fresh);
+                continue;
+            }
         }
 
         if (!live) {
