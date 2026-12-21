@@ -22,6 +22,7 @@
 
 #include "game.hpp"
 #include "sync.hpp"
+#include "wardrobe.hpp"
 
 #include <vise.hpp>
 
@@ -61,13 +62,14 @@ struct Config {
 
 // Une ligne du menu F2.
 struct MenuRow {
-    enum class Kind { GoTo, LandToggle, HudToggle, TagsToggle, Connect, Leave, Close } kind;
+    enum class Kind { GoTo, LandToggle, HudToggle, TagsToggle, Connect, Leave, Perso, Info, Close } kind;
     std::string label;
     int32_t player = -1;
     bool enabled = true;
     std::string detail; // à droite (distance)
     std::string badge;  // pastille (« HÔTE »)
     int toggle = -1;    // interrupteur : -1 aucun, 0 non, 1 oui
+    nonovi::PersoRequest::Kind perso = nonovi::PersoRequest::Kind::None; // onglet Perso (arg : player)
 
     MenuRow(Kind k, std::string text, int32_t p = -1, bool on = true)
         : kind(k), label(std::move(text)), player(p), enabled(on)
@@ -86,6 +88,8 @@ struct State {
     nv_client* client = nullptr;
     std::unique_ptr<nonovi::Game> game;
     std::unique_ptr<nonovi::Sync> sync;
+    std::unique_ptr<nonovi::Wardrobe> wardrobe; // onglet Perso (marche aussi en solo)
+    double clock_s = 0;                         // temps du tick, pour l'onglet Perso
     bool started = false;
 
     std::atomic<bool> hud_visible{true};
@@ -105,6 +109,8 @@ struct State {
     std::atomic<bool> screen_ready{false}; // écran du jeu visible (lu par le tick)
     std::mutex hud_mutex;
     nonovi::HudSnapshot hud;
+    nonovi::PersoView perso;        // onglet Perso, sous hud_mutex
+    nonovi::PersoRequest perso_req; // demande du menu, faite au prochain tick (sous hud_mutex)
 };
 
 State g;
@@ -227,6 +233,7 @@ void start()
 {
     g.started = true;
     g.game = std::make_unique<nonovi::Game>(g.host);
+    g.wardrobe = std::make_unique<nonovi::Wardrobe>(*g.game, g.dir, log_line);
     if (!g.game->can_create_vehicles() || !g.game->can_create_peds())
         log_line("attention : VISE::_CREATE_VEHICLE ou _CREATE_PED indisponible, les copies ne pourront pas être créées");
     if (g.cfg.ask_on_start) {
@@ -286,6 +293,19 @@ void VISE_CALL on_tick(void*, double dt)
                 g.hud = nonovi::HudSnapshot{};
             }
             log_line("partie quittée : F2 pour la rejoindre de nouveau");
+        }
+        g.clock_s += dt;
+        if (g.wardrobe) { // onglet Perso : en partie comme en solo
+            nonovi::PersoRequest req;
+            {
+                std::lock_guard lock(g.hud_mutex);
+                req = std::exchange(g.perso_req, nonovi::PersoRequest{});
+            }
+            g.wardrobe->request(req, g.sync.get());
+            g.wardrobe->tick(g.clock_s, g.sync.get());
+            auto view = g.wardrobe->view();
+            std::lock_guard lock(g.hud_mutex);
+            g.perso = std::move(view);
         }
         if (!g.sync)
             return;
@@ -428,10 +448,43 @@ std::string fmt(const char* f, double v)
 
 // ---- menu F2 ---------------------------------------------------------------------
 
-enum Tab : int { kTabPlayers = 0, kTabDiag = 1, kTabSettings = 2, kTabCount = 3 };
-const char* const kTabNames[kTabCount] = {"Joueurs", "Diagnostic", "Réglages"};
+enum Tab : int { kTabPlayers = 0, kTabPerso = 1, kTabDiag = 2, kTabSettings = 3, kTabCount = 4 };
+const char* const kTabNames[kTabCount] = {"Joueurs", "Perso", "Diagnostic", "Réglages"};
 
-std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s, int tab)
+// Onglet Perso : changer de tenue ; l'autre joueur voit le résultat.
+void perso_rows(std::vector<MenuRow>& rows, const nonovi::HudSnapshot& s, const nonovi::PersoView& p, bool solo)
+{
+    using K = nonovi::PersoRequest::Kind;
+    const auto add = [&rows](K k, std::string label, int32_t arg = -1, bool on = true) -> MenuRow& {
+        MenuRow r{MenuRow::Kind::Perso, std::move(label), arg, on};
+        r.perso = k;
+        rows.push_back(std::move(r));
+        return rows.back();
+    };
+    // Toujours une ligne d'état en tête, pour que les lignes ne bougent pas.
+    rows.push_back({MenuRow::Kind::Info,
+                    p.status.empty() ? std::string("Change de tenue : ") + (solo ? "rejoins la partie pour la montrer"
+                                                                                  : "les autres la voient aussi")
+                                     : p.status,
+                    -1, false});
+    add(K::Passerby, "Essayer la tenue d'un passant").detail = "le plus proche, puis le suivant";
+    if (!solo)
+        for (const auto& pl : s.players)
+            if (!pl.me)
+                add(K::Player, "Mettre la même tenue que " + pl.name, pl.id);
+    auto& undo = add(K::Undo, "Revenir à la tenue d'avant", -1, p.undo > 0);
+    undo.detail = p.undo > 0 ? fmt("%.0f en mémoire", static_cast<double>(p.undo)) : "aucune";
+    for (int i = 0; i < nonovi::Wardrobe::kFavorites; ++i) {
+        char b[64];
+        std::snprintf(b, sizeof b, "Mettre mon favori %d", i + 1);
+        add(K::WearFavorite, b, i, p.favorite[i]).detail = p.favorite[i] ? "" : "vide";
+        std::snprintf(b, sizeof b, "Enregistrer ma tenue dans le favori %d", i + 1);
+        add(K::SaveFavorite, b, i);
+    }
+    add(K::Clean, "Me nettoyer (boue, eau, sang)");
+}
+
+std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s, const nonovi::PersoView& perso, int tab)
 {
     std::vector<MenuRow> rows;
     char buf[160];
@@ -456,6 +509,8 @@ std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s, int tab)
                 rows.push_back({MenuRow::Kind::GoTo, "Personne d'autre dans la partie pour l'instant", -1, false});
             rows.push_back({MenuRow::Kind::Leave, "Quitter la partie (jouer seul)"});
         }
+    } else if (tab == kTabPerso) {
+        perso_rows(rows, s, perso, solo);
     } else if (tab == kTabSettings) {
         MenuRow land{MenuRow::Kind::LandToggle, "Atterrir à côté de l'hôte en arrivant"};
         land.toggle = s.land_on_host ? 1 : 0;
@@ -542,10 +597,10 @@ float draw_diag_page(const Ui& ui, const nonovi::HudSnapshot& s, float x, float 
     return y + 6;
 }
 
-void draw_menu(const Ui& ui, const nonovi::HudSnapshot& s)
+void draw_menu(const Ui& ui, const nonovi::HudSnapshot& s, const nonovi::PersoView& perso)
 {
     const int tab = std::clamp(g.menu_tab.load(), 0, kTabCount - 1);
-    const auto rows = menu_rows(s, tab);
+    const auto rows = menu_rows(s, perso, tab);
     const int sel = std::clamp(g.menu_sel.load(), 0, static_cast<int>(rows.size()) - 1);
     const float pw = std::min(760.0f, ui.w() - 40);
     const float x = (ui.w() - pw) * 0.5f;
@@ -647,7 +702,7 @@ void menu_key(uint32_t vk)
     std::vector<MenuRow> rows;
     {
         std::lock_guard lock(g.hud_mutex);
-        rows = menu_rows(g.hud, tab);
+        rows = menu_rows(g.hud, g.perso, tab);
     }
     const int n = static_cast<int>(rows.size());
     int sel = std::clamp(g.menu_sel.load(), 0, n - 1);
@@ -707,6 +762,15 @@ void menu_key(uint32_t vk)
         case MenuRow::Kind::Leave:
             g.pending_leave = true; // fait au prochain tick (natives)
             g.menu_open = false;
+            break;
+        case MenuRow::Kind::Perso:
+            if (r.enabled) {
+                std::lock_guard lock(g.hud_mutex);
+                g.perso_req = nonovi::PersoRequest{r.perso, r.player};
+                g.perso.status = "un instant…"; // affiché tout de suite, fait au tick
+            }
+            break;
+        case MenuRow::Kind::Info:
             break;
         case MenuRow::Kind::Close:
             g.menu_open = false;
@@ -821,9 +885,11 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
     const Ui ui(d);
     const bool menu = g.menu_open.load();
     nonovi::HudSnapshot s;
+    nonovi::PersoView perso;
     {
         std::lock_guard lock(g.hud_mutex);
         s = g.hud;
+        perso = g.perso;
     }
     if (g.tags_visible.load() && !menu)
         draw_tags(ui, s.tags);
@@ -833,7 +899,7 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
     if (g.asking.load() && g.screen_ready.load())
         draw_question(ui);
     if (menu)
-        draw_menu(ui, s);
+        draw_menu(ui, s, perso);
 }
 
 void VISE_CALL on_key(void*, uint32_t vk, int32_t down, uint32_t mods)
