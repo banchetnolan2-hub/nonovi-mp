@@ -1337,3 +1337,34 @@ fn sync_audit_reaches_the_diagnostics_page() {
     assert!(bob.audit_age_ms.unwrap() < 2_500);
     assert!(sim.clients[b].1.last_audit().is_some());
 }
+
+/// Bug du 21/12 : un joueur qui revient trouve des dizaines de voitures,
+/// chacune avec son aspect complet. Le serveur mettait 16 messages fiables
+/// (~700 octets chacun) dans un seul datagramme, trop gros, refusé à chaque
+/// tick : le joueur ne recevait plus rien. Ils doivent maintenant tous
+/// arriver.
+#[test]
+fn joiner_receives_many_cars_with_full_look() {
+    let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.02 }, 24);
+    sim.add("alice", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let look: Vec<u32> = (0..MAX_LOOK_ITEMS as u32).map(|i| u32::MAX - i).collect();
+    let cars: Vec<u32> = (0..40).map(|_| sim.clients[0].1.spawn(EntityKind::Ambient, 77)).collect();
+    for &car in &cars {
+        sim.clients[0].1.set_info(car, |i| i.look = look.clone());
+    }
+    sim.run(3_000_000, &mut |i, c, _| {
+        if i == 0 {
+            for (k, &car) in cars.iter().enumerate() {
+                c.set_owned_state(car, [k as f32 * 5.0, 0.0, 30.0], [0.0; 3], [0.0; 3]);
+            }
+        }
+    });
+    sim.add("bob", "");
+    sim.run(4_000_000, &mut |_, _, _| {});
+    let bob = &sim.clients[1].1;
+    assert!(bob.is_connected(), "Bob est connecté");
+    let with_look = bob.remotes.values().filter(|r| r.info.look == look).count();
+    assert_eq!(with_look, 40, "Bob reçoit les 40 voitures avec leur aspect");
+    assert_eq!(sim.server.diagnostics(sim.now).encode_errors, 0, "aucun datagramme trop gros");
+}
