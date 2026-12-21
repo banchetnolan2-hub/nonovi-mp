@@ -361,6 +361,11 @@ void Sync::update_traffic_guest()
     }
     game_.suppress_peds_this_frame();
 
+    // Recherché par la police : rien n'est retiré, sinon la police que mon jeu
+    // envoie disparaîtrait aussitôt (police.cpp). Le trafic coupé reste coupé.
+    if (my_wanted_ > 0)
+        return;
+
     // Le jeu remet parfois du trafic malgré la densité 0 : retrait global régulier.
     // Mes copies sont des entités de mission : il ne les touche pas.
     if (now_s_ - guest_clear_s_ >= kGuestClearPeriod) {

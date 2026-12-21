@@ -544,6 +544,7 @@ void Sync::update_copies(double)
             continue;
         }
         if (c.kind == NV_KIND_PLAYER) {
+            update_copy_wanted(c, r);
             // Au volant d'un véhicule distant : on l'assoit dans la copie de ce véhicule.
             NativeHandle seat_in{};
             if (auto d = vehicle_driven_by.find(r.owner); d != vehicle_driven_by.end())
