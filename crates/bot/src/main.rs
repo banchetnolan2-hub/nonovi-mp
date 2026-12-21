@@ -71,6 +71,21 @@ struct Args {
     circle: bool,
 }
 
+/// Lancé d'un double-clic (aucune option) : mode « test seul », le même que
+/// `Tester-avec-bot.bat`. Sans ça, le mode par défaut (2 bots, 30 s, modèles
+/// factices 1 et 2) n'est utile qu'aux tests et rien n'apparaît en jeu.
+fn args_or_solo_test() -> Args {
+    if std::env::args_os().len() > 1 {
+        return Args::parse();
+    }
+    println!("Bot NonoVI (test seul) : 1 bot roule derriere toi en jeu. Ferme cette fenetre pour l'arreter.");
+    solo_test_args()
+}
+
+fn solo_test_args() -> Args {
+    Args::parse_from(["nonovi-bot", "--follow", "--count", "1", "--seconds", "0"])
+}
+
 /// Mot de passe lu dans `nonovi.ini` à côté du programme (ligne `password=`).
 /// Le kit de l'hôte y range le même mot de passe que celui du jeu : serveur
 /// et bot le trouvent seuls, même lancés d'un double-clic sans option.
@@ -107,7 +122,7 @@ struct Bot {
 
 fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt().with_env_filter("info").init();
-    let args = Args::parse();
+    let args = args_or_solo_test();
     let password = args.password.clone().or_else(password_from_ini).unwrap_or_default();
     let start = Instant::now();
     let mut bots = Vec::new();
@@ -347,6 +362,15 @@ fn find_human(c: &Client, names: &HashMap<ClientId, String>) -> Option<([f32; 3]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_runs_the_solo_test() {
+        let a = solo_test_args();
+        assert!(a.follow);
+        assert_eq!(a.count, 1);
+        assert_eq!(a.seconds, 0);
+        assert!(!a.walk && !a.circle);
+    }
 
     fn line(speed: f32, secs: u64) -> VecDeque<Pose> {
         (0..=secs * 30)
