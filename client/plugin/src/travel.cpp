@@ -72,8 +72,61 @@ void Sync::start_travel(int32_t player_id, bool automatic)
     game_.start_load_scene(travel_dest_, kLoadRadius);
     game_.request_collision(travel_dest_);
     travel_text_ = "en route vers " + player_name(player_id) + "...";
-    log(std::string(automatic ? "arrivée dans le monde de l'hôte : " : "menu : ") + "je vais à côté de " +
+    log(std::string(automatic ? "automatique : " : "menu : ") + "je vais à côté de " +
         player_name(player_id));
+}
+
+// Après la mort : le jeu fait réapparaître le joueur (hôpital...), souvent
+// loin de l'autre joueur. Une fois l'écran revenu et le personnage vivant
+// depuis 3 s, il est ramené à côté du joueur le plus proche s'il en est à
+// plus de 150 m (nonovi.ini « return_after_death = 0 » pour ne pas le faire).
+void Sync::update_return_after_death(bool have_me, Vec3 me)
+{
+    constexpr double kAliveDelay = 3.0;
+    constexpr float kFar = 150.0f;
+    if (!my_ped_.valid())
+        return;
+    if (game_.is_dead(my_ped_)) {
+        if (!died_) {
+            died_ = true;
+            log("je suis mort : retour près des autres après la réapparition" +
+                std::string(return_after_death_ ? "" : " (désactivé dans nonovi.ini)"));
+        }
+        alive_since_s_ = -1.0;
+        return;
+    }
+    if (!died_)
+        return;
+    if (!game_.screen_visible() || game_.switch_in_progress()) {
+        alive_since_s_ = -1.0;
+        return;
+    }
+    if (alive_since_s_ < 0.0)
+        alive_since_s_ = now_s_;
+    if (now_s_ - alive_since_s_ < kAliveDelay)
+        return;
+    died_ = false;
+    if (!return_after_death_ || !have_me)
+        return;
+    int32_t best = -1;
+    float best_d = 0.0f;
+    for (const auto& [id, at] : player_target_) {
+        if (id == my_id_)
+            continue;
+        const float d = dist(me, at);
+        if (best < 0 || d < best_d) {
+            best = id;
+            best_d = d;
+        }
+    }
+    if (best < 0)
+        return;
+    if (best_d <= kFar) {
+        log("réapparu près de " + player_name(best) + " : pas de déplacement");
+        return;
+    }
+    toast("Retour à côté de " + player_name(best));
+    start_travel(best, true);
 }
 
 void Sync::update_travel()
@@ -119,6 +172,7 @@ void Sync::update_travel()
             else
                 log("je suis déjà près de l'hôte : pas de déplacement");
         }
+        update_return_after_death(have_me, me);
         return;
 
     case Travel::Loading: {

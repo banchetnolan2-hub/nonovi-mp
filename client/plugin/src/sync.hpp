@@ -80,6 +80,7 @@ public:
     void go_to_player(int32_t player_id);
     void set_land_on_host(bool on) { land_on_host_ = on; }
     void set_replay_shots(bool on) { replay_shots_ = on; }
+    void set_return_after_death(bool on) { return_after_death_ = on; }
 
 private:
     // Étapes de création d'une copie (aucune n'attend : chaque tick avance d'un pas).
@@ -211,6 +212,7 @@ private:
     // Voyage vers un autre joueur (travel.cpp).
     void update_travel();
     void start_travel(int32_t player_id, bool automatic);
+    void update_return_after_death(bool have_me, Vec3 me);
     [[nodiscard]] std::string player_name(int32_t id) const;
 
     // Passager (sync.cpp) : ma place, et le véhicule d'un id réseau chez moi.
@@ -315,7 +317,10 @@ private:
     int vehicles_exploded_ = 0;
     int seated_hits_ = 0;
     double wanted_read_s_ = -100.0;
-    int32_t my_wanted_ = 0; // mes étoiles (0 : pas recherché) // coups transmis à des joueurs assis en voiture (journal) // voitures échangées pour une plus proche d'un joueur (journal)
+    int32_t my_wanted_ = 0; // mes étoiles (0 : pas recherché)
+    bool return_after_death_ = true;
+    bool died_ = false;           // mort, pas encore revenu près des autres
+    double alive_since_s_ = -1.0; // vivant et écran visible depuis // coups transmis à des joueurs assis en voiture (journal) // voitures échangées pour une plus proche d'un joueur (journal)
     uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;
