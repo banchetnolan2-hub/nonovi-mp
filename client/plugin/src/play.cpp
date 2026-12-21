@@ -213,6 +213,36 @@ void Sync::update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r,
     walk_copy(c, cmd, here, target);
 }
 
+// Joueur assis dans une voiture : avant, ses coups n'étaient jamais suivis
+// (on ne passait pas par update_player_copy), donc lui tirer dessus en
+// voiture ne lui faisait rien. Seuls les coups portés par un personnage
+// (HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED) sont transmis : les chocs de la voiture,
+// lui les subit déjà chez lui, les compter deux fois le tuerait trop vite.
+void Sync::seated_hits(uint32_t net_id, Copy& c)
+{
+    if (game_.is_dead(c.handle))
+        return;
+    if (!c.health_ready) {
+        game_.set_health_pool(c.handle, kCopyHealthPool);
+        c.health_ready = true;
+        c.last_hp = -1;
+        return;
+    }
+    const int32_t hp = game_.health(c.handle);
+    if (c.last_hp >= 0 && hp < c.last_hp) {
+        const int32_t hit = c.last_hp - hp;
+        if (hit >= kMinHit && hit <= kMaxHit && game_.damaged_by_ped(c.handle)) {
+            nv_damage(client_, net_id, static_cast<float>(hit));
+            ++seated_hits_;
+        }
+        game_.set_health(c.handle, c.last_hp);
+        game_.clear_last_damage(c.handle);
+        c.last_hp = -1;
+    } else {
+        c.last_hp = hp;
+    }
+}
+
 // Copie d'un passant de l'hôte : sa tenue, visible, mort s'il est mort chez
 // l'hôte, sinon il marche comme les copies de joueurs.
 void Sync::update_ped_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd)

@@ -184,6 +184,7 @@ private:
     void update_player_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd);
     void update_ped_copy(uint32_t net_id, Copy& c, const nv_remote_info& r, const nv_command& cmd);
     void walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target);
+    void seated_hits(uint32_t net_id, Copy& c);
     void on_damaged(float amount, int32_t from);
     void on_world(const nv_event& e);
     void drop_driver(Copy& c) const;
@@ -307,7 +308,8 @@ private:
     bool link_lost_ = false;
     double vehicle_damage_read_s_ = -100.0;
     int vehicle_damage_applied_ = 0; // copies remises aux dégâts du propriétaire (journal)
-    int vehicles_exploded_ = 0; // voitures échangées pour une plus proche d'un joueur (journal)
+    int vehicles_exploded_ = 0;
+    int seated_hits_ = 0; // coups transmis à des joueurs assis en voiture (journal) // voitures échangées pour une plus proche d'un joueur (journal)
     uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;

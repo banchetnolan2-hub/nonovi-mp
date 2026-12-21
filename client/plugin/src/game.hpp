@@ -373,6 +373,18 @@ public:
         (void)vise::game::Weapon(inv_).equip(ped, weapon == 0 ? kUnarmed : weapon);
     }
 
+    // ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED « h->b » et
+    // CLEAR_ENTITY_LAST_DAMAGE_ENTITY « h-> » (re-shards/sweep-ped-entity-player,
+    // corroborées) : un coup vient-il d'un personnage (tir, coup) et non d'un choc ?
+    [[nodiscard]] bool damaged_by_ped(NativeHandle h) const
+    {
+        return inv_.try_call<bool>(vise::natives::ENTITY::HAS_ENTITY_BEEN_DAMAGED_BY_ANY_PED, h).value_or(false);
+    }
+    void clear_last_damage(NativeHandle h) const
+    {
+        (void)inv_.invoke_void(vise::natives::ENTITY::CLEAR_ENTITY_LAST_DAMAGE_ENTITY, h);
+    }
+
     // ---- dégâts des véhicules (vehicle_damage.cpp) --------------------------------------
     [[nodiscard]] VehicleDamage vehicle_damage(NativeHandle veh) const
     {
