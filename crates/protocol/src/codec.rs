@@ -55,6 +55,42 @@ pub fn encode_split(
     mut next_seq: impl FnMut() -> u32,
 ) -> (Vec<Vec<u8>>, u32) {
     let (mut out, mut failed) = (Vec::new(), 0u32);
+    // Messages fiables trop gros ensemble (ex. un joueur qui arrive reçoit
+    // d'un coup des dizaines de voitures avec leur aspect, ~700 octets
+    // chacune) : on les répartit sur plusieurs datagrammes. Sinon le premier
+    // datagramme ne passait jamais et le joueur restait bloqué (21/12).
+    let packet_of = |reliable: Vec<(u32, Message)>, acks: Vec<u32>, unreliable: Vec<Message>| Packet {
+        protocol: crate::PROTOCOL_VERSION,
+        seq: 0,
+        reliable,
+        acks,
+        unreliable,
+    };
+    let head_fits = |o: &Outbox| encode(&packet_of(o.reliable.clone(), o.acks.clone(), o.unreliable.clone())).is_ok();
+    if outbox.reliable.len() > 1 && !head_fits(&outbox) {
+        let mut groups: Vec<Vec<(u32, Message)>> = vec![Vec::new()];
+        for m in std::mem::take(&mut outbox.reliable) {
+            let cur = groups.last_mut().expect("au moins un groupe");
+            cur.push(m);
+            if cur.len() > 1 && encode(&packet_of(cur.clone(), Vec::new(), Vec::new())).is_err() {
+                let m = cur.pop().expect("vient d'être ajouté");
+                groups.push(vec![m]);
+            }
+        }
+        // Le dernier groupe part avec les acquittements s'il tient avec eux.
+        outbox.reliable = groups.pop().unwrap_or_default();
+        if !head_fits(&outbox) {
+            groups.push(std::mem::take(&mut outbox.reliable));
+        }
+        for g in groups {
+            let mut p = packet_of(g, Vec::new(), Vec::new());
+            p.seq = next_seq();
+            match encode(&p) {
+                Ok(b) => out.push(b),
+                Err(_) => failed += 1, // un seul message plus gros qu'un datagramme
+            }
+        }
+    }
     let mut first = true;
     loop {
         if !first && outbox.states.is_empty() {
@@ -171,6 +207,35 @@ mod tests {
         let bytes = encode(&p).unwrap();
         assert!(bytes.len() < 200, "{} octets", bytes.len());
         assert_eq!(decode(&bytes).unwrap(), p);
+    }
+
+    /// Un joueur qui arrive reçoit beaucoup de gros messages fiables d'un
+    /// coup : ils doivent partir, répartis sur plusieurs datagrammes.
+    #[test]
+    fn many_big_reliable_messages_are_split() {
+        let info = VehicleInfo { look: vec![u32::MAX; MAX_LOOK_ITEMS], ..Default::default() };
+        let reliable: Vec<(u32, Message)> =
+            (1..=16).map(|i| (i, Message::VehicleChanged { net_id: i, info: info.clone() })).collect();
+        let mut seq = 0;
+        let (out, failed) = encode_split(
+            Outbox { reliable, acks: vec![1, 2], unreliable: vec![], states: vec![] },
+            |s| vec![Message::States(s)],
+            || {
+                seq += 1;
+                seq
+            },
+        );
+        assert_eq!(failed, 0);
+        assert!(out.len() >= 8, "{} datagrammes", out.len());
+        let mut got = Vec::new();
+        let mut acks = 0;
+        for b in &out {
+            let p = decode(b).unwrap();
+            acks += p.acks.len();
+            got.extend(p.reliable.into_iter().map(|(id, _)| id));
+        }
+        assert_eq!(got, (1..=16).collect::<Vec<_>>(), "tous, dans l'ordre");
+        assert_eq!(acks, 2);
     }
 
     #[test]
