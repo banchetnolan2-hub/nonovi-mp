@@ -19,6 +19,11 @@ pub const LINK_LOST_US: u64 = 5_000_000;
 /// Un écart plus grand entre deux appels à `tick` veut dire que le jeu était
 /// en pause (chargement, fenêtre en arrière-plan) : ce n'est pas la faute du réseau.
 const PAUSE_US: u64 = 1_000_000;
+/// Voiture garée ou passant arrêté (trafic de l'hôte) : un état toutes les
+/// 0,2 s au lieu de 30 par seconde. Reste sous `MAX_EXTRAPOLATION_US`
+/// (0,25 s) : la copie ne passe jamais en « figée ». Le premier mouvement
+/// part tout de suite.
+pub const IDLE_STATE_INTERVAL_US: u64 = 200_000;
 /// Avance maximale des copies de véhicules (voir `Client::vehicle_lead_us`).
 pub const VEHICLE_LEAD_MAX_US: u64 = 250_000;
 
@@ -98,6 +103,26 @@ pub enum Event {
     },
 }
 
+/// Immobile : vitesse quasi nulle, et ni déplacée (2 cm) ni tournée (0,5°)
+/// depuis le dernier état envoyé.
+fn is_idle(prev: &Pose, now: &Pose) -> bool {
+    let speed2: f32 = now.2.iter().map(|v| v * v).sum();
+    let moved = dist(prev.0, now.0);
+    let turned = (0..3).map(|i| angle_diff_deg(prev.1[i], now.1[i]).abs()).fold(0.0f32, f32::max);
+    speed2 < 0.05 * 0.05 && moved < 0.02 && turned < 0.5
+}
+
+fn angle_diff_deg(a: f32, b: f32) -> f32 {
+    let d = (b - a) % 360.0;
+    if d > 180.0 {
+        d - 360.0
+    } else if d < -180.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
     pub snaps: u16,
@@ -126,6 +151,12 @@ pub struct Client {
     /// local_ref -> net_id une fois confirmé par le serveur.
     pub owned: BTreeMap<u32, Option<NetId>>,
     owned_states: HashMap<u32, Pose>,
+    /// Dernier état envoyé de chaque entité possédée : pose et heure locale.
+    last_sent: HashMap<u32, (Pose, u64)>,
+    /// États non envoyés car l'entité ne bougeait pas (diagnostic).
+    pub idle_skipped: u64,
+    /// États envoyés (diagnostic).
+    pub states_sent: u64,
     pub remotes: BTreeMap<NetId, Remote>,
     pub events: Vec<Event>,
     pub counters: Counters,
@@ -179,6 +210,9 @@ impl Client {
             next_local_ref: 1,
             owned: BTreeMap::new(),
             owned_states: HashMap::new(),
+            last_sent: HashMap::new(),
+            idle_skipped: 0,
+            states_sent: 0,
             remotes: BTreeMap::new(),
             events: Vec::new(),
             counters: Counters::default(),
@@ -313,6 +347,7 @@ impl Client {
             None => {}
         }
         self.owned_states.remove(&local_ref);
+        self.last_sent.remove(&local_ref);
         self.owned_kinds.remove(&local_ref);
         self.owned_info.remove(&local_ref);
         self.info_pending.remove(&local_ref);
@@ -455,6 +490,7 @@ impl Client {
                     // On l'a perdue au profit d'un autre joueur.
                     self.owned.remove(&local_ref);
                     self.owned_states.remove(&local_ref);
+                    self.last_sent.remove(&local_ref);
                     let info = self.owned_info.remove(&local_ref).unwrap_or_default();
                     self.info_pending.remove(&local_ref);
                     let kind = self.owned_kinds.remove(&local_ref).unwrap_or(EntityKind::Vehicle);
@@ -611,10 +647,21 @@ impl Client {
             if local_us.saturating_sub(self.last_state_sent_us) >= interval {
                 self.last_state_sent_us = local_us;
                 let now = self.clock.server_now(local_us);
-                for (r, (pos, rot, vel)) in &self.owned_states {
-                    if let Some(Some(net_id)) = self.owned.get(r) {
-                        states.push(EntityState { net_id: *net_id, time_us: now, pos: *pos, rot: *rot, vel: *vel });
+                for (r, pose) in &self.owned_states {
+                    let Some(Some(net_id)) = self.owned.get(r) else { continue };
+                    let ambient = self.owned_kinds.get(r).is_some_and(|k| k.is_ambient());
+                    if ambient {
+                        if let Some((prev, at)) = self.last_sent.get(r) {
+                            if is_idle(prev, pose) && local_us.saturating_sub(*at) < IDLE_STATE_INTERVAL_US {
+                                self.idle_skipped += 1;
+                                continue;
+                            }
+                        }
                     }
+                    self.last_sent.insert(*r, (*pose, local_us));
+                    self.states_sent += 1;
+                    let (pos, rot, vel) = *pose;
+                    states.push(EntityState { net_id: *net_id, time_us: now, pos, rot, vel });
                 }
             }
             if local_us.saturating_sub(self.last_report_us) >= 1_000_000 {

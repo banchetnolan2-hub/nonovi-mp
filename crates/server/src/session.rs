@@ -36,7 +36,7 @@ impl Default for Config {
             timeout_us: 20_000_000,
             max_entities_per_client: 32,
             orphan_timeout_us: 300_000_000,
-            max_ambient: 48,
+            max_ambient: 56,
             max_ambient_peds: 24,
         }
     }

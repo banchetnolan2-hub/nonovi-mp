@@ -164,6 +164,8 @@ private:
     bool remove_world_ped(NativeHandle ped);
     void share_ambient(NativeHandle veh, uint64_t model);
     void share_peds(Vec3 me);
+    void swap_for_closer(const std::vector<NativeHandle>& found);
+    [[nodiscard]] float nearest_player_dist(Vec3 p) const;
     [[nodiscard]] int traffic_count() const;
 
     // Partie jouable à deux (play.cpp).
@@ -285,6 +287,7 @@ private:
     uint32_t outfit_ref_ = 0;
     double weapon_read_s_ = -100.0;
     bool peds_logged_ = false;
+    int traffic_swaps_ = 0; // voitures échangées pour une plus proche d'un joueur (journal)
     uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;
