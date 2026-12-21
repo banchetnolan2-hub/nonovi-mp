@@ -423,7 +423,9 @@ fn outfit_and_passenger_seat_reach_others() {
 
     // Passager : Alice monte à l'arrière de la voiture de Bob ; Bob le sait.
     let car = sim.clients[1].1.spawn(EntityKind::Vehicle, 9);
-    sim.run(500_000, &mut |_, _, _| {});
+    // 10 % de pertes : la réponse peut demander quelques renvois (l'ordre des
+    // tables de hachage change d'un lancement à l'autre, et avec lui le tirage).
+    sim.run(1_500_000, &mut |_, _, _| {});
     let car_net = sim.clients[1].1.net_id(car).unwrap();
     sim.clients[0].1.set_info(ped, |i| i.passenger_of = Some((car_net, 0)));
     sim.run(1_000_000, &mut |_, _, _| {});
@@ -528,6 +530,87 @@ fn host_shares_traffic_and_hands_it_over_when_leaving() {
     let gained = sim.clients[0].1.events.iter().filter(|e| matches!(e, Event::OwnershipGained { .. })).count();
     assert_eq!(gained, 2, "le plugin de Bob est prévenu pour chacune");
     assert_eq!(sim.clients[1].1.remotes.len(), 2, "Carol les voit toujours");
+}
+
+/// Monde permanent (serveur sur un NAS) : quand tout le monde part, les
+/// voitures du trafic restent dans le monde partagé, sans propriétaire ;
+/// celui qui revient les reçoit et peut les reprendre. Les passants, eux, partent.
+#[test]
+fn traffic_stays_in_the_world_when_everyone_leaves() {
+    let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.05 }, 31);
+    sim.add("alice", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let car = sim.clients[0].1.spawn(EntityKind::Ambient, 5);
+    let ped = sim.clients[0].1.spawn(EntityKind::AmbientPed, 6);
+    sim.run(1_000_000, &mut |_, c, _| {
+        c.set_owned_state(car, [10.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+        c.set_owned_state(ped, [12.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+    });
+    let car_net = sim.clients[0].1.net_id(car).unwrap();
+    let (addr, mut alice) = sim.clients.remove(0);
+    let bye = alice.disconnect();
+    sim.send(addr, SERVER.parse().unwrap(), bye);
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.server.entity_count(), 1, "la voiture reste, le passant part");
+    assert_eq!(sim.server.owner_of(car_net), Some(None), "sans propriétaire");
+
+    // Bob arrive plus tard : il devient hôte, reçoit la voiture et la reprend.
+    sim.add("bob", "");
+    sim.run(1_000_000, &mut |_, _, _| {});
+    let bob_id = sim.clients[0].1.id;
+    assert!(sim.clients[0].1.remotes.contains_key(&car_net), "Bob reçoit la voiture restée dans le monde");
+    sim.clients[0].1.take_ownership(car_net);
+    sim.run(1_000_000, &mut |_, _, _| {});
+    assert_eq!(sim.server.owner_of(car_net), Some(bob_id));
+}
+
+/// Quand son propriétaire part, une voiture du trafic va à l'hôte s'il est
+/// près d'elle ; loin (autre bout de la carte), elle attend sans propriétaire.
+/// Plein de voitures : celle sans propriétaire la plus loin laisse sa place.
+#[test]
+fn far_traffic_waits_for_a_nearby_player_and_makes_room() {
+    let mut sim = Sim::new(Link { latency_us: 20_000, jitter_us: 5_000, loss: 0.0 }, 32);
+    sim.add("alice", "");
+    sim.run(300_000, &mut |_, _, _| {});
+    sim.add("bob", "");
+    sim.run(500_000, &mut |_, _, _| {});
+    let a_ped = sim.clients[0].1.spawn(EntityKind::Player, 1);
+    let b_ped = sim.clients[1].1.spawn(EntityKind::Player, 1);
+    // Alice (hôte) : une voiture près d'elle et de Bob, une autre à 2 km.
+    let near = sim.clients[0].1.spawn(EntityKind::Ambient, 5);
+    let far = sim.clients[0].1.spawn(EntityKind::Ambient, 5);
+    let drive = |i: usize, c: &mut Client, _t: f64| {
+        if i == 0 {
+            c.set_owned_state(a_ped, [0.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+            c.set_owned_state(near, [20.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+            c.set_owned_state(far, [2000.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+        } else {
+            c.set_owned_state(b_ped, [40.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+        }
+    };
+    sim.run(1_000_000, &mut |i, c, t| drive(i, c, t));
+    let near_net = sim.clients[0].1.net_id(near).unwrap();
+    let far_net = sim.clients[0].1.net_id(far).unwrap();
+
+    let (addr, mut alice) = sim.clients.remove(0);
+    let bye = alice.disconnect();
+    sim.send(addr, SERVER.parse().unwrap(), bye);
+    sim.run(1_000_000, &mut |_, c, _| c.set_owned_state(b_ped, [40.0, 0.0, 0.0], [0.0; 3], [0.0; 3]));
+    let bob_id = sim.clients[0].1.id;
+    assert_eq!(sim.server.owner_of(near_net), Some(bob_id), "la voiture proche passe à Bob");
+    assert_eq!(sim.server.owner_of(far_net), Some(None), "la lointaine attend sans propriétaire");
+
+    // Le monde est plein (cap baissé à 2 pour le test) : Bob partage une voiture
+    // de plus, la lointaine sans propriétaire laisse sa place.
+    sim.server.set_max_ambient(2);
+    let new_car = sim.clients[0].1.spawn(EntityKind::Ambient, 9);
+    sim.run(1_000_000, &mut |_, c, _| {
+        c.set_owned_state(b_ped, [40.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+        c.set_owned_state(new_car, [50.0, 0.0, 0.0], [0.0; 3], [0.0; 3]);
+    });
+    assert!(sim.clients[0].1.net_id(new_car).is_some(), "la nouvelle voiture est acceptée");
+    assert_eq!(sim.server.owner_of(far_net), None, "la lointaine sans propriétaire est retirée");
+    assert_eq!(sim.server.owner_of(near_net), Some(bob_id), "celle de Bob reste");
 }
 
 #[test]
