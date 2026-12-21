@@ -150,6 +150,9 @@ void Sync::handle_events()
         case NV_EV_CONNECTED:
             my_id_ = e.client_id;
             log("connecté au serveur, joueur n°" + std::to_string(e.client_id));
+            if (link_lost_)
+                toast("Reconnecté à la partie");
+            link_lost_ = false;
             break;
         case NV_EV_REFUSED:
             log("connexion refusée par le serveur : " + text);
@@ -160,6 +163,9 @@ void Sync::handle_events()
             // seule ; ici on oublie tout ce qui était partagé ou copié, et
             // update_mine / le monde de l'hôte repartagent dès la reconnexion.
             log("plus de réponse du serveur : reconnexion (tout sera repartagé)");
+            if (!link_lost_)
+                toast("Connexion perdue : reconnexion...");
+            link_lost_ = true;
             for (auto& [ref, o] : owned_)
                 game_.remove(o.puppet_driver); // mes voitures restent dans le jeu
             owned_.clear();
@@ -188,9 +194,13 @@ void Sync::handle_events()
         case NV_EV_PLAYER_JOINED:
             names_[e.client_id] = text;
             log(text + " a rejoint la partie (n°" + std::to_string(e.client_id) + ")");
+            if (known_players_.insert(e.client_id).second && e.client_id != my_id_ && my_id_ >= 0)
+                toast(text + " a rejoint la partie");
             break;
         case NV_EV_PLAYER_LEFT:
             log(player_name(e.client_id) + " (n°" + std::to_string(e.client_id) + ") est parti");
+            if (known_players_.erase(e.client_id) > 0)
+                toast(player_name(e.client_id) + " a quitté la partie");
             names_.erase(e.client_id);
             player_target_.erase(e.client_id);
             player_yaw_.erase(e.client_id);
@@ -243,6 +253,9 @@ void Sync::handle_events()
             }
             break;
         case NV_EV_HOST_CHANGED:
+            if (host_id_ >= 0 && e.client_id >= 0 && e.client_id != host_id_)
+                toast(e.client_id == my_id_ ? std::string("Tu es maintenant l'hôte : la partie continue chez toi")
+                                            : player_name(e.client_id) + " est maintenant l'hôte");
             host_id_ = e.client_id;
             if (e.client_id >= 0)
                 log("hôte de la partie : joueur n°" + std::to_string(e.client_id));
@@ -694,6 +707,17 @@ void Sync::advance_spawn(uint32_t net_id, Copy& c, Vec3 target, float yaw_deg)
     }
 }
 
+void Sync::toast(const std::string& text)
+{
+    constexpr double kToastTime = 6.0;
+    toasts_.erase(std::remove_if(toasts_.begin(), toasts_.end(), [&](auto& t) { return now_s_ >= t.second; }),
+                  toasts_.end());
+    if (toasts_.size() >= 4)
+        toasts_.erase(toasts_.begin());
+    toasts_.emplace_back(text, now_s_ + kToastTime);
+    log("annonce à l'écran : " + text);
+}
+
 HudSnapshot Sync::snapshot() const
 {
     HudSnapshot s;
@@ -715,6 +739,9 @@ HudSnapshot Sync::snapshot() const
     s.players = players_;
     s.travel = travel_text_;
     s.land_on_host = land_on_host_;
+    for (const auto& [t, until] : toasts_)
+        if (now_s_ < until)
+            s.toasts.push_back(t);
     return s;
 }
 
