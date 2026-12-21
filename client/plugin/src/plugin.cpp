@@ -50,6 +50,7 @@ struct Config {
     bool hud = true;
     bool land_on_host = true;   // invité : placé à côté de l'hôte en arrivant
     bool replay_shots = true;   // tirs des autres montrés sur leur copie
+    bool return_after_death = true; // après la mort : ramené près des autres
     uint32_t menu_key = VK_F2;  // « menu_key = F2 » (F1 à F12)
 };
 
@@ -159,6 +160,8 @@ Config read_config()
             cfg.land_on_host = value != "0";
         else if (key == "replay_shots")
             cfg.replay_shots = value != "0";
+        else if (key == "return_after_death")
+            cfg.return_after_death = value != "0";
         else if (key == "menu_key") {
             // F1 à F12 ; toute autre valeur garde F2.
             if ((value.size() == 2 || value.size() == 3) && (value[0] == 'F' || value[0] == 'f')) {
@@ -188,6 +191,7 @@ void start()
     g.sync = std::make_unique<nonovi::Sync>(*g.game, g.client, log_line);
     g.sync->set_land_on_host(g.cfg.land_on_host);
     g.sync->set_replay_shots(g.cfg.replay_shots);
+    g.sync->set_return_after_death(g.cfg.return_after_death);
 }
 
 // Création d'un véhicule par le jeu, signalée par VISE (thread du tick).
