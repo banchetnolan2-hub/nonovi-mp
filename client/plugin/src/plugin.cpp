@@ -51,12 +51,13 @@ struct Config {
     bool land_on_host = true;   // invité : placé à côté de l'hôte en arrivant
     bool replay_shots = true;   // tirs des autres montrés sur leur copie
     bool return_after_death = true; // après la mort : ramené près des autres
+    bool ask_on_start = true;   // au lancement : demander avant de rejoindre la partie
     uint32_t menu_key = VK_F2;  // « menu_key = F2 » (F1 à F12)
 };
 
 // Une ligne du menu F2.
 struct MenuRow {
-    enum class Kind { GoTo, LandToggle, HudToggle, Close } kind;
+    enum class Kind { GoTo, LandToggle, HudToggle, Connect, Close } kind;
     std::string label;
     int32_t player = -1;
     bool enabled = true;
@@ -81,6 +82,12 @@ struct State {
     std::atomic<int> menu_sel{0};
     std::atomic<int32_t> pending_go_to{-1};
     std::atomic<int> pending_land{-1}; // -1 : rien, 0 ou 1 : nouveau choix
+    // Question au lancement « rejoindre la partie ? » (ask_on_start) :
+    // asking = affichée ; choice = -1 en attente, 0 jouer seul, 1 rejoindre.
+    std::atomic<bool> asking{false};
+    std::atomic<int> choice{-1};
+    std::atomic<bool> solo{false};       // a choisi de jouer seul (le menu F2 propose de rejoindre)
+    std::atomic<bool> screen_ready{false}; // écran du jeu visible (lu par le tick)
     std::mutex hud_mutex;
     nonovi::HudSnapshot hud;
 };
@@ -158,6 +165,8 @@ Config read_config()
             cfg.hud = value != "0";
         else if (key == "land_on_host")
             cfg.land_on_host = value != "0";
+        else if (key == "ask_on_start")
+            cfg.ask_on_start = value != "0";
         else if (key == "replay_shots")
             cfg.replay_shots = value != "0";
         else if (key == "return_after_death")
@@ -176,12 +185,9 @@ Config read_config()
 
 // ---- tick de script ----------------------------------------------------------
 
-void start()
+void connect()
 {
-    g.started = true;
-    g.game = std::make_unique<nonovi::Game>(g.host);
-    if (!g.game->can_create_vehicles() || !g.game->can_create_peds())
-        log_line("attention : VISE::_CREATE_VEHICLE ou _CREATE_PED indisponible, les copies ne pourront pas être créées");
+    g.solo = false;
     g.client = nv_connect(g.cfg.server.c_str(), g.cfg.name.c_str(), g.cfg.password.c_str());
     if (!g.client) {
         log_line("adresse de serveur invalide dans nonovi.ini : « " + g.cfg.server + " »");
@@ -192,6 +198,37 @@ void start()
     g.sync->set_land_on_host(g.cfg.land_on_host);
     g.sync->set_replay_shots(g.cfg.replay_shots);
     g.sync->set_return_after_death(g.cfg.return_after_death);
+}
+
+void start()
+{
+    g.started = true;
+    g.game = std::make_unique<nonovi::Game>(g.host);
+    if (!g.game->can_create_vehicles() || !g.game->can_create_peds())
+        log_line("attention : VISE::_CREATE_VEHICLE ou _CREATE_PED indisponible, les copies ne pourront pas être créées");
+    if (g.cfg.ask_on_start) {
+        g.choice = -1;
+        g.asking = true; // affichée dès que l'écran du jeu est visible
+        log_line("question au lancement : rejoindre la partie ? (Entrée : oui, Retour arrière : jouer seul)");
+    } else {
+        connect();
+    }
+}
+
+// Réponse à la question du lancement, ou « Rejoindre la partie » du menu F2.
+void handle_choice()
+{
+    const int c = g.choice.exchange(-1);
+    if (c < 0 || g.client)
+        return;
+    g.asking = false;
+    if (c == 1) {
+        log_line("choix du joueur : rejoindre la partie");
+        connect();
+    } else {
+        g.solo = true;
+        log_line("choix du joueur : jouer seul (F2 pour rejoindre la partie plus tard)");
+    }
 }
 
 // Création d'un véhicule par le jeu, signalée par VISE (thread du tick).
@@ -212,6 +249,9 @@ void VISE_CALL on_tick(void*, double dt)
                 return; // le jeu n'est pas encore prêt
             start();
         }
+        if (g.asking.load() && g.game)
+            g.screen_ready = g.game->screen_visible();
+        handle_choice();
         if (!g.sync)
             return;
         if (const int land = g.pending_land.exchange(-1); land >= 0) {
@@ -245,6 +285,13 @@ std::vector<MenuRow> menu_rows(const nonovi::HudSnapshot& s)
 {
     std::vector<MenuRow> rows;
     char buf[160];
+    if (g.solo.load()) { // a choisi de jouer seul au lancement
+        rows.push_back({MenuRow::Kind::Connect, "Rejoindre la partie (" + g.cfg.server + ")"});
+        rows.push_back({MenuRow::Kind::HudToggle,
+                        std::string("Diagnostic (F7) : ") + (g.hud_visible.load() ? "affiché" : "masqué")});
+        rows.push_back({MenuRow::Kind::Close, "Fermer le menu"});
+        return rows;
+    }
     for (const auto& p : s.players) {
         if (p.me)
             continue;
@@ -359,6 +406,10 @@ void menu_key(uint32_t vk)
         case MenuRow::Kind::HudToggle:
             g.hud_visible = !g.hud_visible.load();
             break;
+        case MenuRow::Kind::Connect:
+            g.choice = 1; // connexion faite au prochain tick
+            g.menu_open = false;
+            break;
         case MenuRow::Kind::Close:
             g.menu_open = false;
             break;
@@ -367,6 +418,31 @@ void menu_key(uint32_t vk)
     }
     default:
         break;
+    }
+}
+
+// Question du lancement, au centre de l'écran.
+void draw_question(const vise_draw_api_v1* d)
+{
+    const std::string lines[] = {
+        "NonoVI : rejoindre la partie multijoueur ?",
+        "Serveur : " + g.cfg.server + "   pseudo : " + g.cfg.name,
+        "Entrée : OUI, rejoindre      Retour arrière : NON, jouer seul",
+        "(plus tard, F2 permet de rejoindre)",
+    };
+    const float scale = 1.4f;
+    float w = 0, h = 0;
+    d->measure_text(d->ctx, vise::view("Ag"), scale, &w, &h);
+    const float line_h = (h > 0 ? h : 24.0f) + 10.0f;
+    const float box_w = 760.0f;
+    const float x = d->viewport_width * 0.5f;
+    float y = d->viewport_height * 0.40f;
+    d->draw_rect(d->ctx, x - box_w * 0.5f, y - 14, box_w, line_h * 4 + 24, 0.02f, 0.02f, 0.06f, 0.9f, 10);
+    for (size_t i = 0; i < 4; ++i) {
+        const bool title = i == 0;
+        d->draw_text(d->ctx, x, y, vise::view(lines[i]), i == 3 ? 1.0f : scale, title ? 0.55f : 0.9f,
+                     title ? 0.95f : 0.9f, title ? 0.55f : 0.9f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+        y += line_h;
     }
 }
 
@@ -403,6 +479,8 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
         s = g.hud;
     }
     draw_toasts(d, s.toasts); // même diagnostic masqué
+    if (g.asking.load() && g.screen_ready.load())
+        draw_question(d);
     if (!menu && !g.hud_visible.load())
         return;
     if (menu)
@@ -414,6 +492,10 @@ void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
     std::vector<std::pair<std::string, int>> lines; // texte, couleur (0 normal, 1 bon, 2 alerte)
     if (st.refused[0] != 0)
         lines.emplace_back(std::string("NonoVI : refusé (") + st.refused + ")", 2);
+    else if (g.solo.load())
+        lines.emplace_back("NonoVI : tu joues seul (F2 pour rejoindre la partie)", 0);
+    else if (g.asking.load())
+        lines.emplace_back("NonoVI : en attente de ton choix (rejoindre ou jouer seul)", 0);
     else if (!st.connected)
         lines.emplace_back("NonoVI : connexion à " + g.cfg.server + "...", 2);
     else {
@@ -466,6 +548,16 @@ void VISE_CALL on_key(void*, uint32_t vk, int32_t down, uint32_t mods)
     if (!down)
         return;
     const bool repeat = (mods & VISE_KEY_MOD_REPEAT) != 0;
+    if (g.asking.load() && g.screen_ready.load() && !repeat) {
+        if (vk == VK_RETURN || vk == VK_NUMPAD5) {
+            g.choice = 1;
+            return;
+        }
+        if (vk == VK_BACK) {
+            g.choice = 0;
+            return;
+        }
+    }
     if (vk == kHudKey && !repeat)
         g.hud_visible = !g.hud_visible.load();
     else if (vk == g.cfg.menu_key && !repeat) {
