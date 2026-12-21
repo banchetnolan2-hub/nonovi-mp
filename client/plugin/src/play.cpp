@@ -60,7 +60,7 @@ constexpr float kIdleClose = 0.6f;      // arrêté : la copie à moins de 0,6 m
 constexpr float kLead = 1.0f;           // s : on vise là où sera le joueur dans 1 s
 constexpr float kCatchUp = 1.5f;        // m/s de plus par mètre de retard (au-delà de 1 m)
 constexpr float kReaim = 1.0f;          // m : le but a bougé assez pour une nouvelle consigne
-constexpr double kWalkResend = 1.0;     // nouvelle consigne au moins toutes les 1 s
+constexpr double kWalkResend = 1.2;     // nouvelle consigne au moins toutes les 1,2 s (VI-MP : 1200 ms)
 constexpr double kWalkCheck = 1.5;      // contrôle : la consigne fait-elle avancer ?
 constexpr int kWalkMaxFailures = 3;
 // Allure continue et cap (idées du mod 4PlayersCoop, valeurs à nous).
@@ -73,6 +73,10 @@ constexpr float kWalkAhead = 4.5f;      // m : le but est toujours au moins là 
 constexpr float kTurnResend = 0.22f;    // rad : virage net, nouvelle consigne tout de suite
 constexpr float kTurnResendSmall = 0.10f;
 constexpr double kTurnResendMin = 0.35; // s : petit virage, nouvelle consigne après ce délai
+// Retard qui dure : recalage même sous kWalkSnap (VI-MP, essais à plusieurs joueurs :
+// 5 m pendant 1,5 s). Une copie coincée derrière un obstacle ne reste pas en arrière.
+constexpr float kLagSnap = 4.0f;
+constexpr double kLagSnapDelay = 1.5;
 
 // Conduite des copies de voitures.
 constexpr float kPi = 3.14159265358979f;
@@ -327,6 +331,11 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
             game_.stop_tasks(c.handle);
             c.walk_blend = 0.0f;
         }
+        if (c.walk_rate != 1.0f) {
+            game_.set_move_rate(c.handle, 1.0f);
+            c.walk_rate = 1.0f;
+        }
+        c.walk_far_s = -1.0;
         c.walk_pace = 0.0f;
         c.walk_heading = -10.0f;
         c.walk_check_s = -1.0;
@@ -335,7 +344,15 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
     // marche l'interromprait. On ne recale que si la copie est trop loin.
     if (now_s_ < c.act_until_s && d <= kWalkSnap)
         return;
-    if (walk_disabled_ || d > kWalkSnap) {
+    // Retard qui dure (kLagSnap pendant kLagSnapDelay) : recalé aussi.
+    if (d > kLagSnap) {
+        if (c.walk_far_s < 0.0)
+            c.walk_far_s = now_s_;
+    } else {
+        c.walk_far_s = -1.0;
+    }
+    const bool lag_snap = c.walk_far_s >= 0.0 && now_s_ - c.walk_far_s >= kLagSnapDelay;
+    if (walk_disabled_ || d > kWalkSnap || lag_snap) {
         if (!walk_disabled_)
             ++ped_snaps_;
         game_.place_ped(c.handle, target, cmd.rot_deg.z);
@@ -393,6 +410,12 @@ void Sync::walk_copy(Copy& c, const nv_command& cmd, Vec3 here, Vec3 target)
     // À chaque image : allure et cap voulus, sans relancer la consigne.
     game_.set_desired_heading(c.handle, heading);
     game_.set_move_pace(c.handle, c.walk_pace);
+    // En retard de plus d'1 m : les jambes vont un peu plus vite (au plus 1,15).
+    const float rate = std::clamp(1.0f + 0.08f * (d - 1.0f), 1.0f, 1.15f);
+    if (std::fabs(rate - c.walk_rate) > 0.02f) {
+        game_.set_move_rate(c.handle, rate);
+        c.walk_rate = rate;
+    }
 
     // Contrôle : si la consigne ne fait pas avancer la copie, la marche par
     // consigne est coupée pour la partie (retour au placement direct).

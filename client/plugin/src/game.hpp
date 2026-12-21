@@ -287,6 +287,13 @@ public:
     {
         (void)inv_.invoke_void(vise::natives::TASK::SET_PED_DESIRED_MOVE_BLEND_RATIO, ped, blend);
     }
+    // Vitesse de l'animation de marche (PED::SET_PED_MOVE_RATE_OVERRIDE « h,f32-> »,
+    // doc VISE natives-verified). Le jeu ignore toute valeur au-delà de 1,15
+    // (relevé par VI-MP, client/follow.h) : on reste entre 1,0 et 1,15.
+    void set_move_rate(NativeHandle ped, float rate) const
+    {
+        (void)inv_.invoke_void(vise::natives::PED::SET_PED_MOVE_RATE_OVERRIDE, ped, std::clamp(rate, 0.8f, 1.15f));
+    }
     void set_desired_heading(NativeHandle ped, float heading_rad) const
     {
         (void)inv_.invoke_void(vise::natives::PED::SET_PED_DESIRED_HEADING, ped, heading_rad);

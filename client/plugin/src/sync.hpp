@@ -137,6 +137,8 @@ private:
         float walk_pace = 0.0f;       // allure lissée, réglée à chaque image
         float walk_heading = -10.0f;  // cap de la dernière consigne (rad ; < -6 : aucune)
         double walk_tick_s = -1.0;    // dernière image de marche (lissage)
+        double walk_far_s = -1.0;     // depuis quand la copie est loin derrière (-1 : non)
+        float walk_rate = 1.0f;       // vitesse de l'animation demandée
         // Conduite d'une copie de voiture (play.cpp, drive_copy).
         float steer = 0.0f;           // angle des roues appliqué (rad)
         float steer_prev_yaw = 0.0f;  // cap à l'image précédente (rad)
