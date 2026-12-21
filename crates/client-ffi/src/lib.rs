@@ -92,6 +92,9 @@ pub struct NvRemoteInfo {
     pub passenger_seat: i32,
     /// Personnage : arme en main (hachage du jeu, 0 : mains nues).
     pub weapon: u32,
+    /// Véhicule : carrosserie et moteur, de 0 à 1 (1 : neuf).
+    pub body_health: f32,
+    pub engine_health: f32,
 }
 
 #[repr(C)]
@@ -335,6 +338,22 @@ pub unsafe extern "C" fn nv_set_health(c: *mut NvClient, local_ref: u32, health:
     })
 }
 
+/// Véhicule possédé : carrosserie et moteur (0 à 1) et épave. Envoyé
+/// seulement s'ils changent : arrondir avant d'appeler.
+#[no_mangle]
+pub unsafe extern "C" fn nv_set_vehicle_health(c: *mut NvClient, local_ref: u32, body: f32, engine: f32, wrecked: i32) {
+    guard((), || {
+        if let Some(c) = unsafe { client(c) } {
+            let norm = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+            c.udp.client.set_info(local_ref, |i| {
+                i.body_health = norm(body);
+                i.engine_health = norm(engine);
+                i.dead = wrecked != 0;
+            });
+        }
+    })
+}
+
 /// Personnage possédé : vêtements portés (`n` éléments de collection de
 /// tenue, au plus `MAX_OUTFIT_ITEMS` gardés). Envoyé seulement s'ils changent.
 #[no_mangle]
@@ -478,6 +497,8 @@ pub unsafe extern "C" fn nv_remote_at(c: *mut NvClient, index: u32, out: *mut Nv
             passenger_of: r.info.passenger_of.map_or(0, |(v, _)| v),
             passenger_seat: r.info.passenger_of.map_or(-1, |(_, s)| i32::from(s)),
             weapon: r.info.weapon,
+            body_health: if r.info.version == 0 { 1.0 } else { r.info.body_health.clamp(0.0, 1.0) },
+            engine_health: if r.info.version == 0 { 1.0 } else { r.info.engine_health.clamp(0.0, 1.0) },
         };
         1
     })

@@ -36,6 +36,12 @@ inline float dist(Vec3 a, Vec3 b)
 }
 inline bool finite(Vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
 
+// Santé d'un véhicule, échelle 0 à 1 de la version 1.0.2.1.
+struct VehicleDamage {
+    float body = 1.0f, engine = 1.0f;
+    bool wrecked = false;
+};
+
 // Résultat d'une demande de création (VISE::_CREATE_VEHICLE / _CREATE_PED).
 enum class CreateResult { Accepted, Busy, Refused, Unavailable };
 
@@ -365,6 +371,29 @@ public:
     void hold_weapon(NativeHandle ped, uint32_t weapon) const
     {
         (void)vise::game::Weapon(inv_).equip(ped, weapon == 0 ? kUnarmed : weapon);
+    }
+
+    // ---- dégâts des véhicules (vehicle_damage.cpp) --------------------------------------
+    [[nodiscard]] VehicleDamage vehicle_damage(NativeHandle veh) const
+    {
+        VehicleDamage d;
+        const vise::game::Vehicle v(inv_, veh);
+        d.body = v.body_health();
+        d.engine = v.engine_health();
+        d.wrecked = is_dead(veh);
+        return d;
+    }
+    void set_vehicle_damage(NativeHandle veh, float body, float engine) const
+    {
+        const vise::game::Vehicle v(inv_, veh);
+        (void)v.set_body_health(body);
+        (void)v.set_engine_health(engine);
+    }
+    // VEHICLE::EXPLODE_VEHICLE « h,b,b,h » : +0x10 ignoré, +0x18 « dernier
+    // responsable », +0x20 responsable (ici aucun : référence nulle).
+    void explode_vehicle(NativeHandle veh) const
+    {
+        (void)inv_.invoke_void(vise::natives::VEHICLE::EXPLODE_VEHICLE, veh, true, false, NativeHandle{});
     }
 
     // ---- gestes des personnages (actions.cpp) ------------------------------------------

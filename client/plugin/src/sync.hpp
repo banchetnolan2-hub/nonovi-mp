@@ -137,6 +137,9 @@ private:
         float aim_pitch = 0, aim_yaw = 0;
         double act_until_s = -100.0; // jusque-là, la marche laisse le geste se jouer
         double ragdoll_s = -100.0;   // dernière chute demandée
+        // Dégâts d'une copie de véhicule (vehicle_damage.cpp).
+        double damage_check_s = -100.0;
+        bool exploded = false;
     };
 
     struct Owned {
@@ -190,6 +193,9 @@ private:
     void drop_outfit(Copy& c) const;
     // Gestes : saut, escalade, chute, tirs (actions.cpp).
     void update_my_actions();
+    // Dégâts des véhicules (vehicle_damage.cpp).
+    void update_my_vehicle_damage();
+    void update_copy_vehicle_damage(Copy& c, const nv_remote_info& r);
     void on_action(const nv_event& e);
     void replay_actions(Copy& c);
 
@@ -287,7 +293,10 @@ private:
     uint32_t outfit_ref_ = 0;
     double weapon_read_s_ = -100.0;
     bool peds_logged_ = false;
-    int traffic_swaps_ = 0; // voitures échangées pour une plus proche d'un joueur (journal)
+    int traffic_swaps_ = 0;
+    double vehicle_damage_read_s_ = -100.0;
+    int vehicle_damage_applied_ = 0; // copies remises aux dégâts du propriétaire (journal)
+    int vehicles_exploded_ = 0; // voitures échangées pour une plus proche d'un joueur (journal)
     uint32_t seat_net_sent_ = 0;  // véhicule où je suis passager, déjà annoncé
     int32_t seat_sent_ = -1; // personnage dont my_outfit_ est la tenue
     bool outfit_unavailable_logged_ = false;

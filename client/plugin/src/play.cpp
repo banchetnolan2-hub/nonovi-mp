@@ -78,6 +78,7 @@ void Sync::update_play()
     update_my_outfit();
     update_my_weapon();
     update_my_actions();
+    update_my_vehicle_damage();
     update_proximity_ownership();
     update_drivers();
 }
