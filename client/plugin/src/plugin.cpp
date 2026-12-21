@@ -366,18 +366,41 @@ void menu_key(uint32_t vk)
     }
 }
 
+// Annonces (arrivée, départ, reconnexion) : en haut au centre, sur fond sombre.
+void draw_toasts(const vise_draw_api_v1* d, const std::vector<std::string>& toasts)
+{
+    if (toasts.empty())
+        return;
+    const float scale = 1.3f;
+    float w = 0, h = 0;
+    d->measure_text(d->ctx, vise::view("Ag"), scale, &w, &h);
+    const float line_h = (h > 0 ? h : 22.0f) + 10.0f;
+    float y = std::max(20.0f, d->viewport_height * 0.08f);
+    for (const auto& t : toasts) {
+        float tw = 0, th = 0;
+        d->measure_text(d->ctx, vise::view(t), scale, &tw, &th);
+        if (tw <= 0)
+            tw = 12.0f * static_cast<float>(t.size());
+        const float x = d->viewport_width * 0.5f;
+        d->draw_rect(d->ctx, x - tw * 0.5f - 16, y - 6, tw + 32, line_h, 0.02f, 0.02f, 0.06f, 0.8f, 8);
+        d->draw_text(d->ctx, x, y, vise::view(t), scale, 1.0f, 0.9f, 0.5f, 1.0f, VISE_TEXT_ALIGN_CENTER);
+        y += line_h + 6.0f;
+    }
+}
+
 void VISE_CALL on_hud(void*, const vise_draw_api_v1* d)
 {
     if (!d)
         return;
     const bool menu = g.menu_open.load();
-    if (!menu && !g.hud_visible.load())
-        return;
     nonovi::HudSnapshot s;
     {
         std::lock_guard lock(g.hud_mutex);
         s = g.hud;
     }
+    draw_toasts(d, s.toasts); // même diagnostic masqué
+    if (!menu && !g.hud_visible.load())
+        return;
     if (menu)
         draw_menu(d, s);
     if (!g.hud_visible.load())

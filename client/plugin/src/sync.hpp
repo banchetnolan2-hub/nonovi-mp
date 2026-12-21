@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string_view>
 #include <string>
 #include <vector>
@@ -53,6 +54,9 @@ struct HudSnapshot {
     std::vector<PlayerEntry> players;
     std::string travel;         // voyage en cours ou dernier résultat
     bool land_on_host = true;   // invité : atterrir chez l'hôte en arrivant
+    // Annonces à l'écran (arrivée, départ, reconnexion), affichées même
+    // quand le diagnostic est masqué.
+    std::vector<std::string> toasts;
 };
 
 class Sync {
@@ -218,6 +222,7 @@ private:
     [[nodiscard]] bool spawn_in_progress() const;
     [[nodiscard]] bool handle_in_use(NativeHandle h) const;
     void log(const std::string& line);
+    void toast(const std::string& text); // annonce à l'écran pendant kToastTime
 
     Game& game_;
     nv_client* client_;
@@ -294,6 +299,12 @@ private:
     double weapon_read_s_ = -100.0;
     bool peds_logged_ = false;
     int traffic_swaps_ = 0;
+    // Annonces à l'écran : texte et heure de fin. known_players_ survit aux
+    // reconnexions (le serveur renvoie alors toute la liste des joueurs : ce
+    // ne sont pas des arrivées).
+    std::vector<std::pair<std::string, double>> toasts_;
+    std::set<int32_t> known_players_;
+    bool link_lost_ = false;
     double vehicle_damage_read_s_ = -100.0;
     int vehicle_damage_applied_ = 0; // copies remises aux dégâts du propriétaire (journal)
     int vehicles_exploded_ = 0; // voitures échangées pour une plus proche d'un joueur (journal)
