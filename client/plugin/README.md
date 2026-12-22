@@ -91,7 +91,7 @@ Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
 1. Lancez `nonovi-server.exe`. Si le pare-feu Windows pose la question,
    autorisez les réseaux privés.
 2. Copiez `nonovi-client.asi` et `nonovi.ini` dans `vodka-win64\plugins\`
-   (Tequila : voir [`client/tequila`](../tequila/README.md)).
+   (ou `bin\plugins\`, voir « Avec LarpMoreBetter »).
    Retirez `nonovi-probe.asi` s'il y est encore.
 3. Lancez le jeu, chargez votre partie et allez dans un endroit **dégagé et
    plat** (un parking, par exemple). Le cadre de diagnostic en haut à gauche
@@ -108,6 +108,22 @@ Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
 6. Ouvrez `http://127.0.0.1:7879/` pour le diagnostic du serveur.
 7. Envoyez-moi `vodka-win64\plugins\nonovi-client.log` et une capture du cadre
    de diagnostic.
+
+## Avec LarpMoreBetter
+
+[LarpMoreBetter](https://github.com/larp-more-better/larp-more-better) lance le
+jeu depuis `bin\larp.exe` : VISE et ses dossiers sont donc dans `bin\`.
+
+- Plugin et réglages : `bin\plugins\nonovi-client.asi` et `nonovi.ini`.
+- Script de test : `bin\scripts\nonovi-pnj.luau`.
+- Journaux : `bin\plugins\nonovi-client.log` et `bin\vise.log`.
+- Le plugin est le même fichier que pour VODKA. Il est compilé avec le SDK de
+  VISE 0.9.0 ; celui de VISE 0.9.5 n'en diffère que par un commentaire.
+- Touches prises par LarpMoreBetter : F5, F6, F8, F9, F10 et Ctrl+F12. NonoVI
+  utilise F2 et F7, et le script de test F11.
+
+Le serveur ne dépend pas du portage : un joueur sous LarpMoreBetter et un autre
+sous VODKA utilisent le même protocole (à confirmer en jeu).
 
 ## Lire le cadre de diagnostic (F7)
 

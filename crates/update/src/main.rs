@@ -1,10 +1,10 @@
 //! `Jouer-NonoVI.exe` : lanceur de l'invité.
 //!
-//! Posé à côté de `vodka.exe` ou de `tequila.exe`. À chaque lancement :
+//! Posé à côté de `vodka.exe`. À chaque lancement :
 //! 1. lit l'adresse du serveur et le mot de passe dans `plugins\nonovi.ini` ;
 //! 2. se met lui-même à jour si le serveur sert une autre version de lui-même ;
 //! 3. met à jour `plugins\nonovi-client.asi` si le serveur en sert une autre ;
-//! 4. ouvre le lanceur du portage présent dans ce dossier ([`GAMES`]).
+//! 4. ouvre le lanceur VODKA (`vodka-launcher.exe`, sinon `vodka.exe`).
 //!
 //! Serveur injoignable : le jeu s'ouvre quand même, avec la version actuelle.
 
@@ -17,8 +17,6 @@ use nonovi_update::{fetch, hex8, sha256, Fetch, FetchError};
 
 const SELF_NAME: &str = "Jouer-NonoVI.exe";
 const PLUGIN_NAME: &str = "nonovi-client.asi";
-/// Programmes qui ouvrent le jeu, par ordre de préférence.
-const GAMES: [&str; 4] = ["vodka-launcher.exe", "tequila-launcher.exe", "vodka.exe", "tequila.exe"];
 /// Argument passé à la nouvelle version après une mise à jour du lanceur.
 const AFTER_SELF_UPDATE: &str = "--apres-maj";
 
@@ -166,9 +164,9 @@ fn report(e: FetchError) -> bool {
 }
 
 fn finish(dir: &Path, clean: bool) -> bool {
-    let game = GAMES.iter().map(|n| dir.join(n)).find(|p| p.exists());
+    let game = ["vodka-launcher.exe", "vodka.exe"].iter().map(|n| dir.join(n)).find(|p| p.exists());
     let Some(game) = game else {
-        println!("[!] Ni VODKA ni Tequila ici : Jouer-NonoVI.exe doit etre a cote de vodka.exe ou tequila.exe.");
+        println!("[!] Pas de vodka-launcher.exe ni vodka.exe ici : Jouer-NonoVI.exe doit etre a cote.");
         return false;
     };
     println!("Ouverture de {}...", game.file_name().unwrap_or_default().to_string_lossy());
