@@ -1,11 +1,11 @@
 -- NonoVI : test du filtre de création de VISE (étape 1 du plan « vraie
 -- session commune »).
 --
--- À mettre dans vodka-win64\scripts\ (à côté de vise-luau.asi). Utilise
+-- À mettre dans vodka-win64\scripts\, ou bin\scripts\ avec LarpMoreBetter. Utilise
 -- uniquement l'interface documentée de VISE : vise.spawn (docs/spawn-intercept.md)
 -- et vise.events. Ne touche à aucune mémoire du jeu.
 --
--- Modes (touche F10 pour passer au suivant, ou événement « nonovi:pnj_mode »
+-- Modes (touche F11 pour passer au suivant, ou événement « nonovi:pnj_mode »
 -- envoyé par le plugin NonoVI, ce qui permettra au serveur de le piloter) :
 --   observe    : compte les créations du jeu, ne change rien (par défaut).
 --   block_peds : bloque les passants créés par le jeu.
@@ -19,7 +19,8 @@
 -- Toutes les secondes, le script envoie ses compteurs au plugin par
 -- « nonovi:pnj_stats » (audit de désynchronisation, page de diagnostic).
 
-local TOGGLE_KEY = "F10"
+-- Pas F10 : LarpMoreBetter (et d'autres portages) y ouvrent leurs réglages.
+local TOGGLE_KEY = "F11"
 local ORDER = { "observe", "block_peds", "block_all" }
 local CODE = { observe = 1, block_peds = 2, block_all = 3 }
 
