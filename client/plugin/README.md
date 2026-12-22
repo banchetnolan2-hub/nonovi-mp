@@ -90,7 +90,8 @@ Il faut le kit de test (`nonovi-client.asi`, `nonovi.ini`,
 
 1. Lancez `nonovi-server.exe`. Si le pare-feu Windows pose la question,
    autorisez les réseaux privés.
-2. Copiez `nonovi-client.asi` et `nonovi.ini` dans `vodka-win64\plugins\`.
+2. Copiez `nonovi-client.asi` et `nonovi.ini` dans `vodka-win64\plugins\`
+   (Tequila : voir [`client/tequila`](../tequila/README.md)).
    Retirez `nonovi-probe.asi` s'il y est encore.
 3. Lancez le jeu, chargez votre partie et allez dans un endroit **dégagé et
    plat** (un parking, par exemple). Le cadre de diagnostic en haut à gauche
